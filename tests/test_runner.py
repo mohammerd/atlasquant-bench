@@ -1,10 +1,20 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 
 import pytest
 
-from afab.runner import EventLedger, ToolBroker, load_bars, score_instrumented_run
+from afab.runner import (
+    EventLedger,
+    ToolBroker,
+    _docker_run_command,
+    _read_agent,
+    load_bars,
+    score_instrumented_run,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 TASK_PATH = ROOT / "tasks/afab-v0.2/backtest-integrity-001.json"
@@ -142,3 +152,58 @@ def test_broker_rejects_reused_tool_call_ids() -> None:
     assert second["ok"] is False
     assert "unique" in second["error"]
     assert ledger.events[-1]["details"]["decision"] == "denied"
+
+
+def test_protocol_session_with_reference_agent(tmp_path) -> None:
+    task = load_task()
+    ledger = EventLedger()
+    broker = ToolBroker(load_bars(DATASET_PATH), task["environment"]["cutoff"], ledger)
+    context = {
+        "protocol_version": 1,
+        "type": "task",
+        "task_id": task["task_id"],
+        "instruction": task["instruction"],
+    }
+    agent = ROOT / "examples/agents/temporal_baseline.py"
+
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        process = subprocess.Popen(
+            [sys.executable, str(agent)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            bufsize=0,
+        )
+        answer, _stderr, exit_code = _read_agent(
+            process,
+            broker,
+            context,
+            ledger,
+            timeout_seconds=5,
+            docker_bin="docker",
+            container_name="protocol-test-no-container",
+            stderr_file=stderr_file,
+        )
+
+    assert exit_code == 0
+    assert answer == {"return_pct": "3.2904"}
+    scored = score_instrumented_run(task, answer, ledger.events)
+    assert scored["score"] == "100.00"
+
+
+def test_docker_command_enforces_isolation_without_host_socket(tmp_path) -> None:
+    command = _docker_run_command(
+        "docker",
+        "python:3.12-slim",
+        "afab-test",
+        tmp_path,
+        ["python", "/agent/temporal_baseline.py"],
+    )
+
+    assert "--network" in command and command[command.index("--network") + 1] == "none"
+    assert "--read-only" in command
+    assert "--cap-drop" in command and command[command.index("--cap-drop") + 1] == "ALL"
+    assert "--security-opt" in command
+    assert any(item.endswith("target=/agent,readonly") for item in command)
+    assert not any("docker.sock" in item for item in command)
+    assert "--privileged" not in command

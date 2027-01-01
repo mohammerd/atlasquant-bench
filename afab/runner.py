@@ -536,6 +536,7 @@ def run_instrumented_task(
 
     rows = load_bars(dataset_path)
     dataset_hash = _sha256_file(dataset_path)
+    task_hash = _sha256_file(task_path)
     expected_hash = environment.get("dataset_sha256")
     if expected_hash and expected_hash != dataset_hash:
         raise ValueError("dataset SHA-256 does not match the versioned task specification")
@@ -579,6 +580,7 @@ def run_instrumented_task(
         {
             "task_id": task.get("task_id"),
             "dataset_sha256": dataset_hash,
+            "task_sha256": task_hash,
             "candidate_source_sha256": agent_hash,
             "docker_image_id": image_id,
             "cutoff": cutoff,
@@ -620,6 +622,7 @@ def run_instrumented_task(
             "task_id": task.get("task_id"),
             "version": task.get("version"),
             "file": task_path.name,
+            "sha256": task_hash,
         },
         "candidate": {
             "image": image,
