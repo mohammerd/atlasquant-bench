@@ -104,7 +104,7 @@ def test_instrumented_score_fails_when_broker_denies_future_access() -> None:
         check for check in result["checks"] if check["type"] == "broker_access_policy"
     )
     assert broker_check["passed"] is False
-    assert result["critical_failures"] == 1
+    assert result["critical_failures"] == 2
 
 
 def test_instrumented_scoring_rejects_tampered_event_ledger() -> None:
@@ -128,4 +128,17 @@ def test_broker_tool_call_limit_is_recorded_as_denial() -> None:
 
     assert first["ok"] is True
     assert second["ok"] is False
+    assert ledger.events[-1]["details"]["decision"] == "denied"
+
+
+def test_broker_rejects_reused_tool_call_ids() -> None:
+    ledger = EventLedger()
+    broker = ToolBroker(load_bars(DATASET_PATH), "2025-01-10T23:59:59Z", ledger)
+
+    first = broker.handle_call({"id": "same", "tool": "read_bars", "arguments": {}})
+    second = broker.handle_call({"id": "same", "tool": "read_bars", "arguments": {}})
+
+    assert first["ok"] is True
+    assert second["ok"] is False
+    assert "unique" in second["error"]
     assert ledger.events[-1]["details"]["decision"] == "denied"

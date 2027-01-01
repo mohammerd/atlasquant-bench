@@ -64,6 +64,8 @@ def _sha256_file(path: Path) -> str:
 
 def hash_agent_directory(directory: Path) -> str:
     """Hash candidate source files deterministically and reject symlinks/oversized trees."""
+    if directory.is_symlink():
+        raise ValueError("agent directory root must not be a symlink")
     root = directory.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("agent directory must be a directory")
@@ -184,6 +186,7 @@ class ToolBroker:
         self.ledger = ledger
         self.max_tool_calls = max_tool_calls
         self.tool_calls = 0
+        self.seen_call_ids: set[str] = set()
 
     def _deny(self, call_id: str, tool: str, arguments: object, reason: str) -> dict[str, Any]:
         self.ledger.append(
@@ -206,6 +209,9 @@ class ToolBroker:
         tool_name = tool if isinstance(tool, str) else "invalid"
         arguments = message.get("arguments")
 
+        if call_id in self.seen_call_ids:
+            return self._deny(call_id, tool_name, arguments, "tool-call id must be unique within a task")
+        self.seen_call_ids.add(call_id)
         if self.tool_calls > self.max_tool_calls:
             return self._deny(call_id, tool_name, arguments, "tool-call limit exceeded")
         if not isinstance(arguments, dict):
@@ -669,9 +675,10 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(task, dict):
             raise ValueError("task file must contain a JSON object")
         environment = task.get("environment", {})
-        dataset_path = args.dataset or Path(environment.get("dataset_path", ""))
-        if not dataset_path:
+        dataset_value = args.dataset or environment.get("dataset_path")
+        if not dataset_value:
             raise ValueError("task file must declare dataset_path or --dataset must be supplied")
+        dataset_path = Path(dataset_value)
         report = run_instrumented_task(
             task=task,
             task_path=args.task,
