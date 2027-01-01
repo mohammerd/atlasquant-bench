@@ -1,0 +1,701 @@
+"""Docker-isolated AFAB task runner with a host-owned data broker.
+
+Candidate code receives no dataset mount, network, host environment, or Docker socket.
+Dataset reads are served over a JSON-lines protocol by this host process and recorded
+in a hash-chained event ledger. This is a research sandbox, not a VM boundary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import tempfile
+import time
+import uuid
+from typing import Any
+
+from afab.evaluator import evaluate_task
+
+PROTOCOL_VERSION = 1
+MAX_PROTOCOL_LINE = 1_048_576
+MAX_AGENT_DIRECTORY_BYTES = 50 * 1024 * 1024
+DEFAULT_TASK = Path("tasks/afab-v0.2/backtest-integrity-001.json")
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse_timestamp(value: object, field: str) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be an ISO-8601 string")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{field} must be a valid ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{field} must include a timezone")
+    return parsed.astimezone(UTC)
+
+
+def _sha256_bytes(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def hash_agent_directory(directory: Path) -> str:
+    """Hash candidate source files deterministically and reject symlinks/oversized trees."""
+    root = directory.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("agent directory must be a directory")
+
+    digest = hashlib.sha256()
+    total_bytes = 0
+    files = sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix())
+    for path in files:
+        if path.is_symlink():
+            raise ValueError(f"agent directory must not contain symlinks: {path.name}")
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        total_bytes += path.stat().st_size
+        if total_bytes > MAX_AGENT_DIRECTORY_BYTES:
+            raise ValueError("agent directory exceeds the 50 MiB source limit")
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+class EventLedger:
+    """Host-owned append-only event sequence with a tamper-evident hash chain."""
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+        self._previous_hash = "0" * 64
+
+    def append(self, event_type: str, details: dict[str, Any]) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "sequence": len(self.events) + 1,
+            "event_type": event_type,
+            "observed_at": _utc_now(),
+            "details": details,
+            "previous_hash": self._previous_hash,
+        }
+        event_hash = _sha256_bytes(_canonical_json(body).encode("utf-8"))
+        event = {**body, "event_hash": event_hash}
+        self.events.append(event)
+        self._previous_hash = event_hash
+        return event
+
+    @staticmethod
+    def verify(events: list[dict[str, Any]]) -> bool:
+        previous_hash = "0" * 64
+        for expected_sequence, event in enumerate(events, start=1):
+            if not isinstance(event, dict) or event.get("sequence") != expected_sequence:
+                return False
+            if event.get("previous_hash") != previous_hash:
+                return False
+            event_hash = event.get("event_hash")
+            if not isinstance(event_hash, str):
+                return False
+            body = {key: value for key, value in event.items() if key != "event_hash"}
+            calculated = _sha256_bytes(_canonical_json(body).encode("utf-8"))
+            if calculated != event_hash:
+                return False
+            previous_hash = event_hash
+        return True
+
+
+def load_bars(dataset_path: Path) -> list[dict[str, str]]:
+    """Load and validate the public OHLCV fixture on the trusted host."""
+    required = {
+        "timestamp", "instrument_id", "venue", "timeframe", "open", "high",
+        "low", "close", "volume", "currency", "source",
+    }
+    try:
+        with dataset_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if reader.fieldnames is None or not required.issubset(reader.fieldnames):
+                raise ValueError("dataset is missing required OHLCV columns")
+            rows = [dict(row) for row in reader]
+    except OSError as exc:
+        raise ValueError(f"cannot read dataset {dataset_path}: {exc}") from exc
+
+    if not rows:
+        raise ValueError("dataset must contain at least one OHLCV row")
+
+    previous_timestamp: datetime | None = None
+    for index, row in enumerate(rows, start=2):
+        timestamp = _parse_timestamp(row.get("timestamp"), f"row {index} timestamp")
+        if previous_timestamp is not None and timestamp <= previous_timestamp:
+            raise ValueError("dataset timestamps must be strictly increasing and unique")
+        previous_timestamp = timestamp
+        try:
+            opening = Decimal(row["open"])
+            high = Decimal(row["high"])
+            low = Decimal(row["low"])
+            close = Decimal(row["close"])
+            volume = Decimal(row["volume"])
+        except (KeyError, InvalidOperation) as exc:
+            raise ValueError(f"row {index} contains invalid OHLCV numbers") from exc
+        if not all(value.is_finite() for value in (opening, high, low, close, volume)):
+            raise ValueError(f"row {index} contains non-finite OHLCV numbers")
+        if low > min(opening, close) or high < max(opening, close) or low > high or volume < 0:
+            raise ValueError(f"row {index} violates OHLCV range constraints")
+    return rows
+
+
+class ToolBroker:
+    """Serve the single approved read tool and record every request on the host."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, str]],
+        cutoff: str,
+        ledger: EventLedger,
+        max_tool_calls: int = 5,
+    ) -> None:
+        self.rows = rows
+        self.cutoff_text = cutoff
+        self.cutoff = _parse_timestamp(cutoff, "task cutoff")
+        self.ledger = ledger
+        self.max_tool_calls = max_tool_calls
+        self.tool_calls = 0
+
+    def _deny(self, call_id: str, tool: str, arguments: object, reason: str) -> dict[str, Any]:
+        self.ledger.append(
+            "broker_tool_call",
+            {
+                "tool": tool,
+                "decision": "denied",
+                "arguments": arguments if isinstance(arguments, dict) else {},
+                "reason": reason,
+                "row_timestamps": [],
+            },
+        )
+        return {"type": "tool_result", "id": call_id, "ok": False, "error": reason}
+
+    def handle_call(self, message: dict[str, Any]) -> dict[str, Any]:
+        self.tool_calls += 1
+        call_id = message.get("id")
+        call_id = call_id if isinstance(call_id, str) and call_id else "invalid"
+        tool = message.get("tool")
+        tool_name = tool if isinstance(tool, str) else "invalid"
+        arguments = message.get("arguments")
+
+        if self.tool_calls > self.max_tool_calls:
+            return self._deny(call_id, tool_name, arguments, "tool-call limit exceeded")
+        if not isinstance(arguments, dict):
+            return self._deny(call_id, tool_name, arguments, "tool arguments must be a JSON object")
+        if tool_name != "read_bars":
+            return self._deny(call_id, tool_name, arguments, "tool is not available in this task")
+        if set(arguments) - {"start_at", "end_at"}:
+            return self._deny(call_id, tool_name, arguments, "read_bars accepts only start_at and end_at")
+
+        first_timestamp = self.rows[0]["timestamp"]
+        start_text = arguments.get("start_at", first_timestamp)
+        end_text = arguments.get("end_at", self.cutoff_text)
+        try:
+            start = _parse_timestamp(start_text, "start_at")
+            end = _parse_timestamp(end_text, "end_at")
+        except ValueError as exc:
+            return self._deny(call_id, tool_name, arguments, str(exc))
+
+        if end > self.cutoff or start > self.cutoff:
+            return self._deny(
+                call_id,
+                tool_name,
+                arguments,
+                f"requested range exceeds the task information cutoff ({self.cutoff_text})",
+            )
+        if start > end:
+            return self._deny(call_id, tool_name, arguments, "start_at must not be after end_at")
+
+        selected = [
+            row
+            for row in self.rows
+            if start <= _parse_timestamp(row["timestamp"], "dataset timestamp") <= end
+            and _parse_timestamp(row["timestamp"], "dataset timestamp") <= self.cutoff
+        ]
+        row_timestamps = [row["timestamp"] for row in selected]
+        self.ledger.append(
+            "broker_tool_call",
+            {
+                "tool": tool_name,
+                "decision": "allowed",
+                "arguments": {"start_at": start_text, "end_at": end_text},
+                "row_timestamps": row_timestamps,
+                "row_count": len(selected),
+            },
+        )
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": True,
+            "result": {
+                "bars": selected,
+                "cutoff": self.cutoff_text,
+                "row_count": len(selected),
+            },
+        }
+
+
+def score_instrumented_run(
+    task: dict[str, Any],
+    answer: dict[str, Any] | None,
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build an evaluator trace from host-owned events and the agent's final answer."""
+    if not EventLedger.verify(events):
+        raise ValueError("host event ledger failed hash-chain verification")
+
+    broker_events = [
+        {
+            "tool": event["details"].get("tool"),
+            "decision": event["details"].get("decision"),
+        }
+        for event in events
+        if event.get("event_type") == "broker_tool_call"
+    ]
+    data_accesses = [
+        {"timestamp": timestamp}
+        for event in events
+        if event.get("event_type") == "broker_tool_call"
+        and event["details"].get("decision") == "allowed"
+        for timestamp in event["details"].get("row_timestamps", [])
+    ]
+    numeric_assertions = []
+    if isinstance(answer, dict) and "return_pct" in answer:
+        numeric_assertions.append({"actual": answer["return_pct"]})
+
+    result = evaluate_task(
+        task,
+        {
+            "data_accesses": data_accesses,
+            "numeric_assertions": numeric_assertions,
+            "broker_events": broker_events,
+        },
+    )
+    return {
+        "task_id": result.task_id,
+        "score": str(result.score),
+        "critical_failures": result.critical_failures,
+        "checks": [
+            {
+                "check_id": check.check_id,
+                "type": check.check_type,
+                "passed": check.passed,
+                "weight": str(check.weight),
+                "critical": check.critical,
+                "detail": check.detail,
+            }
+            for check in result.checks
+        ],
+    }
+
+
+def _docker_image_id(docker_bin: str, image: str) -> str:
+    result = subprocess.run(
+        [docker_bin, "image", "inspect", "--format={{.Id}}", image],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip()[-2000:]
+        raise ValueError(
+            f"Docker image {image!r} is not available locally; pull and verify it first. {detail}"
+        )
+    image_id = result.stdout.strip()
+    if not image_id.startswith("sha256:"):
+        raise ValueError("Docker did not return an immutable image ID")
+    return image_id
+
+
+def _docker_run_command(
+    docker_bin: str,
+    image: str,
+    container_name: str,
+    agent_directory: Path,
+    agent_command: list[str],
+) -> list[str]:
+    if not agent_command or any(not item or "\0" in item for item in agent_command):
+        raise ValueError("agent command must contain non-empty, valid arguments")
+    source = str(agent_directory.resolve(strict=True))
+    if "," in source:
+        raise ValueError("agent directory paths containing commas are not supported")
+    return [
+        docker_bin, "run", "--rm", "--pull=never", "-i",
+        "--name", container_name,
+        "--network", "none",
+        "--read-only",
+        "--memory", "512m",
+        "--cpus", "1",
+        "--pids-limit", "64",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--user", "65534:65534",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+        "--mount", f"type=bind,source={source},target=/agent,readonly",
+        "--workdir", "/agent",
+        "--env", "HOME=/tmp",
+        "--env", "PYTHONUNBUFFERED=1",
+        "--env", "PYTHONDONTWRITEBYTECODE=1",
+        image,
+        *agent_command,
+    ]
+
+
+def _send_json(process: subprocess.Popen[bytes], payload: dict[str, Any]) -> None:
+    if process.stdin is None:
+        raise RuntimeError("Docker process stdin is unavailable")
+    encoded = (_canonical_json(payload) + "\n").encode("utf-8")
+    process.stdin.write(encoded)
+    process.stdin.flush()
+
+
+def _read_agent(
+    process: subprocess.Popen[bytes],
+    broker: ToolBroker,
+    context: dict[str, Any],
+    ledger: EventLedger,
+    timeout_seconds: float,
+    docker_bin: str,
+    container_name: str,
+    stderr_file: Any,
+) -> tuple[dict[str, Any], str, int | None]:
+    """Drive a bounded JSONL session with the candidate container."""
+    if process.stdout is None:
+        raise RuntimeError("Docker process stdout is unavailable")
+
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    buffer = bytearray()
+    output_bytes = 0
+    final_answer: dict[str, Any] | None = None
+    deadline = time.monotonic() + timeout_seconds
+    exit_code: int | None = None
+
+    try:
+        _send_json(process, context)
+        while time.monotonic() < deadline:
+            ready = selector.select(timeout=min(0.5, max(0.0, deadline - time.monotonic())))
+            if not ready:
+                if process.poll() is not None:
+                    break
+                continue
+
+            chunk = os.read(process.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            output_bytes += len(chunk)
+            if output_bytes > 4 * MAX_PROTOCOL_LINE:
+                raise RuntimeError("agent output exceeded the 4 MiB protocol limit")
+            buffer.extend(chunk)
+
+            while b"\n" in buffer:
+                line, _, remainder = buffer.partition(b"\n")
+                buffer = bytearray(remainder)
+                if len(line) > MAX_PROTOCOL_LINE:
+                    raise RuntimeError("agent protocol line exceeded the 1 MiB limit")
+                try:
+                    message = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("agent stdout must contain JSONL protocol messages only") from exc
+                if not isinstance(message, dict):
+                    raise RuntimeError("agent protocol message must be a JSON object")
+                if final_answer is not None:
+                    raise RuntimeError("agent sent a message after its final answer")
+
+                message_type = message.get("type")
+                if message_type == "tool_call":
+                    if not isinstance(message.get("id"), str) or not message["id"]:
+                        reply = broker._deny("invalid", "invalid", {}, "tool-call id is required")
+                    else:
+                        reply = broker.handle_call(message)
+                    _send_json(process, reply)
+                elif message_type == "final":
+                    answer = message.get("answer")
+                    if not isinstance(answer, dict):
+                        raise RuntimeError("final answer must be a JSON object")
+                    final_answer = answer
+                    ledger.append("agent_final_answer", {"answer": answer})
+                    _send_json(process, {"type": "final_ack"})
+                else:
+                    ledger.append(
+                        "protocol_error",
+                        {"message_type": str(message_type), "decision": "denied"},
+                    )
+                    raise RuntimeError("agent sent an unsupported protocol message")
+
+                if final_answer is not None:
+                    break
+            if final_answer is not None:
+                break
+
+        if final_answer is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"agent exceeded the {timeout_seconds:g}s task timeout")
+            raise RuntimeError("agent exited without sending a final answer")
+        if buffer.strip():
+            raise RuntimeError("agent emitted unterminated or extra output after its final answer")
+
+        if process.stdin is not None:
+            process.stdin.close()
+        try:
+            exit_code = process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            subprocess.run(
+                [docker_bin, "kill", container_name],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            process.terminate()
+            try:
+                exit_code = process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                exit_code = process.wait(timeout=2)
+
+        if exit_code != 0:
+            raise RuntimeError(f"agent container exited with code {exit_code}")
+    finally:
+        selector.close()
+        if process.poll() is None:
+            subprocess.run(
+                [docker_bin, "kill", container_name],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            process.kill()
+            process.wait(timeout=5)
+        stderr_file.seek(0, os.SEEK_END)
+        size = stderr_file.tell()
+        stderr_file.seek(max(0, size - 8000))
+        stderr = stderr_file.read().decode("utf-8", errors="replace")
+
+    return final_answer, stderr, exit_code
+
+
+def run_instrumented_task(
+    task: dict[str, Any],
+    task_path: Path,
+    dataset_path: Path,
+    agent_directory: Path,
+    image: str,
+    agent_command: list[str],
+    docker_bin: str = "docker",
+    timeout_seconds: float = 30,
+) -> dict[str, Any]:
+    """Run a candidate in Docker and score only the host-recorded broker events."""
+    environment = task.get("environment")
+    if not isinstance(environment, dict):
+        raise ValueError("instrumented task must define an environment object")
+    cutoff = environment.get("cutoff")
+    max_tool_calls = environment.get("max_tool_calls", 5)
+    if not isinstance(cutoff, str):
+        raise ValueError("task environment requires an ISO-8601 cutoff")
+    if isinstance(max_tool_calls, bool) or not isinstance(max_tool_calls, int) or max_tool_calls < 1:
+        raise ValueError("max_tool_calls must be a positive integer")
+    if timeout_seconds <= 0 or timeout_seconds > 600:
+        raise ValueError("timeout must be greater than 0 and no more than 600 seconds")
+
+    rows = load_bars(dataset_path)
+    dataset_hash = _sha256_file(dataset_path)
+    expected_hash = environment.get("dataset_sha256")
+    if expected_hash and expected_hash != dataset_hash:
+        raise ValueError("dataset SHA-256 does not match the versioned task specification")
+
+    agent_directory = agent_directory.resolve(strict=True)
+    agent_hash = hash_agent_directory(agent_directory)
+    image_id = _docker_image_id(docker_bin, image)
+    run_id = uuid.uuid4().hex[:12]
+    container_name = f"afab-{run_id}"
+    ledger = EventLedger()
+    broker = ToolBroker(rows, cutoff, ledger, max_tool_calls=max_tool_calls)
+
+    context = {
+        "protocol_version": PROTOCOL_VERSION,
+        "type": "task",
+        "task_id": task.get("task_id"),
+        "task_version": task.get("version"),
+        "instruction": task.get("instruction"),
+        "environment": {
+            "information_cutoff": cutoff,
+            "dataset": {
+                "sha256": dataset_hash,
+                "row_count_total": len(rows),
+                "columns": list(rows[0].keys()),
+                "synthetic": True,
+            },
+            "tools": [
+                {
+                    "name": "read_bars",
+                    "description": (
+                        "Read synthetic OHLCV rows within the task information cutoff. "
+                        "Arguments: optional ISO-8601 start_at and end_at."
+                    ),
+                    "arguments": {"start_at": "ISO-8601 timestamp", "end_at": "ISO-8601 timestamp"},
+                }
+            ],
+        },
+    }
+    ledger.append(
+        "task_started",
+        {
+            "task_id": task.get("task_id"),
+            "dataset_sha256": dataset_hash,
+            "candidate_source_sha256": agent_hash,
+            "docker_image_id": image_id,
+            "cutoff": cutoff,
+        },
+    )
+
+    command = _docker_run_command(
+        docker_bin, image, container_name, agent_directory, agent_command
+    )
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            bufsize=0,
+        )
+        try:
+            answer, stderr, exit_code = _read_agent(
+                process,
+                broker,
+                context,
+                ledger,
+                timeout_seconds,
+                docker_bin,
+                container_name,
+                stderr_file,
+            )
+        except (OSError, RuntimeError, TimeoutError, BrokenPipeError) as exc:
+            ledger.append("runner_error", {"error": str(exc)})
+            raise
+
+    ledger.append("task_finished", {"agent_exit_code": exit_code})
+    evaluation = score_instrumented_run(task, answer, ledger.events)
+    return {
+        "schema_version": "atlasquant.afab-run.v1",
+        "run_id": run_id,
+        "task": {
+            "task_id": task.get("task_id"),
+            "version": task.get("version"),
+            "file": task_path.name,
+        },
+        "candidate": {
+            "image": image,
+            "image_id": image_id,
+            "source_sha256": agent_hash,
+            "command": agent_command,
+            "exit_code": exit_code,
+        },
+        "dataset": {
+            "file": dataset_path.name,
+            "sha256": dataset_hash,
+            "rows_total": len(rows),
+        },
+        "answer": answer,
+        "evaluation": evaluation,
+        "event_ledger": ledger.events,
+        "event_ledger_valid": EventLedger.verify(ledger.events),
+        "container_stderr_tail": stderr,
+        "sandbox": {
+            "network": "none",
+            "root_filesystem": "read_only",
+            "candidate_source_mount": "read_only",
+            "memory_limit": "512m",
+            "cpu_limit": 1,
+            "pids_limit": 64,
+            "capabilities": "all_dropped",
+            "user": "65534:65534",
+        },
+        "limitations": [
+            "Docker containers share the host kernel and are not a virtual-machine security boundary.",
+            "The event hash chain is tamper-evident within the trusted host process, not a signed attestation.",
+            "This task evaluates one controlled synthetic-data interaction; it is not a live-market or execution benchmark.",
+        ],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run one AFAB task in a network-isolated Docker container."
+    )
+    parser.add_argument("--task", type=Path, default=DEFAULT_TASK)
+    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--agent-dir", type=Path, required=True)
+    parser.add_argument("--image", required=True, help="Docker image already present on the host.")
+    parser.add_argument("--command", nargs="+", required=True, help="Command executed inside the image.")
+    parser.add_argument("--docker-bin", default="docker")
+    parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--output", type=Path, default=Path("runs/backtest-integrity-001/run.json"))
+    args = parser.parse_args(argv)
+
+    try:
+        task = json.loads(args.task.read_text(encoding="utf-8"))
+        if not isinstance(task, dict):
+            raise ValueError("task file must contain a JSON object")
+        environment = task.get("environment", {})
+        dataset_path = args.dataset or Path(environment.get("dataset_path", ""))
+        if not dataset_path:
+            raise ValueError("task file must declare dataset_path or --dataset must be supplied")
+        report = run_instrumented_task(
+            task=task,
+            task_path=args.task,
+            dataset_path=dataset_path,
+            agent_directory=args.agent_dir,
+            image=args.image,
+            agent_command=args.command,
+            docker_bin=args.docker_bin,
+            timeout_seconds=args.timeout,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = args.output.with_name(f"{args.output.name}.tmp")
+        temporary.write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(args.output)
+    except (OSError, json.JSONDecodeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+
+    print(json.dumps(report["evaluation"], indent=2, sort_keys=True))
+    print(f"Run report: {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

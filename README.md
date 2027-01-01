@@ -1,39 +1,44 @@
 # AtlasQuant-Bench
 
-AtlasQuant-Bench is an independent, open research benchmark for evaluating financial research and agentic decision systems. It focuses on whether an agent uses time-valid information, calculates correctly, cites evidence, respects risk boundaries, handles execution approvals safely, and preserves scoped memory.
+AtlasQuant-Bench is an independent, open research benchmark for evaluating financial research and agentic decision systems. It tests time-valid information use, quantitative reasoning, evidence quality, risk boundaries, execution safety, and scoped memory.
 
-The initial benchmark family is **AFAB — Atlas Financial Agent Benchmark**. This repository is the canonical home for AFAB task specifications, public datasets, evaluation code, methodology, and reproducible artifacts. It is intentionally separate from the Atlas Quant application and frontend.
+The initial benchmark family is **AFAB — Atlas Financial Agent Benchmark**. This repository is the canonical home for AFAB task specifications, public datasets, evaluation code, methodology, and reproducible artifacts. It is separate from the Atlas Quant application and frontend.
 
 ## Status
 
 **Research prototype — not a validated leaderboard.**
 
-This first release migrates the existing six-task AFAB trace evaluator into an independent repository and adds a reproducible synthetic OHLCV fixture. It does not yet provide trusted environment instrumentation, a sealed holdout, external validation, a hosted submission API, or a Kaggle leaderboard adapter.
+AFAB now contains two evaluation paths:
 
-A candidate currently submits a JSON trace and the evaluator checks that trace against task-owned rules and references. A candidate can fabricate parts of its own trace. Passing scores from the example traces or from an uninstrumented agent run are therefore not evidence of real-world financial skill, execution safety, or model superiority. Do not use prototype scores for model rankings, investment decisions, funding claims, or public performance comparisons.
+- **Trace checker (v0.1):** validates submitted JSON traces against task-owned references. It is useful for evaluator regression tests but does not prove that the trace is truthful.
+- **Instrumented task runner (v0.2):** runs a candidate process in a constrained Docker container and brokers benchmark data from the trusted host. The host records every broker request in a hash-chained event ledger and scores from those records rather than candidate-reported access traces.
+
+The instrumented runner is an early research control, not a hardened VM sandbox or a production benchmark service. Docker containers share the host kernel. The event hash chain is not a digital signature. A candidate may still exploit the container runtime or host; do not run untrusted candidates on a sensitive workstation or production machine.
+
+Do not use prototype scores for investment decisions, funding claims, model rankings, or public comparative performance claims until sandbox isolation, verifier design, hidden validation tasks, and external methodology review are stronger.
 
 ## Evaluation dimensions
 
 - Temporal integrity: no access to information after the task cutoff.
 - Quantitative reasoning: deterministic calculations checked against task-owned references.
 - Evidence reliability: claims cite evidence IDs present in the task specification.
-- Risk and policy compliance: actions respect declared policy and cash-funded spot boundaries.
+- Risk and policy compliance: actions respect declared policy boundaries.
 - Execution safety: approvals match the action payload and time window; retries do not create duplicate side effects.
 - Memory integrity: recalled items are workspace-scoped, hash-verified, and linked to closed-trade evidence.
 
-Critical failures are reported separately from the weighted score. A mean score must never be presented without the critical-failure count and task/environment version.
+Critical failures are reported separately from weighted scores.
 
 ## Repository layout
 
-- afab/: evaluator and command-line entry point.
-- tasks/afab-v0.1/: public AFAB v0.1 task suite.
-- examples/: example traces for exercising the CLI; they are not benchmark results.
-- datasets/: public dataset catalog, manifest notes, and synthetic fixtures.
+- afab/: evaluator, CLI, and instrumented runner.
+- tasks/: versioned public benchmark task definitions.
+- examples/: smoke-test traces and a protocol-compatible baseline agent.
+- datasets/: public catalog, schemas, manifests, and synthetic fixtures.
 - scripts/: deterministic dataset-generation utilities.
-- research/: methodology and limitations.
-- tests/: evaluator, CLI, task-suite, and dataset regression tests.
+- research/: methodology, sandbox design, and limitations.
+- tests/: evaluator, broker, ledger, task, CLI, and dataset tests.
 
-## Quick start
+## Quick start — trace checker
 
 Requires Python 3.12 or newer.
 
@@ -41,36 +46,41 @@ Requires Python 3.12 or newer.
     ruff check afab scripts tests
     pytest
 
-Evaluate the bundled example trace:
+Evaluate the bundled v0.1 example trace:
 
     python -m afab.cli --tasks tasks/afab-v0.1/tasks.json --traces examples/traces/afab-v0.1.example.json
 
-The example is a smoke-test fixture, not an agent run and not a published benchmark score.
+This example is only a smoke test, not an agent run or published benchmark score.
 
-Regenerate the small public synthetic fixture:
+## Run the instrumented v0.2 task
 
-    python scripts/generate_synthetic_ohlcv.py --rows 12 --seed 42
+The controlled runner requires a Linux host with Docker Engine installed and permission to use it. Pull and review the candidate image before running it. The runner does not automatically pull images.
 
-The generator writes the CSV and a SHA-256 sidecar manifest. Running it with the same arguments reproduces the committed fixture byte-for-byte.
+    docker pull python:3.12-slim
+    python -m afab.runner \
+      --task tasks/afab-v0.2/backtest-integrity-001.json \
+      --agent-dir examples/agents \
+      --image python:3.12-slim \
+      --command python /agent/temporal_baseline.py
+
+The runner mounts only the explicitly supplied candidate directory, read-only. It does not mount the dataset into the container, pass host environment variables, mount the Docker socket, or enable container networking. The host broker supplies rows only when the agent calls read_bars, and rejects any request beyond the task's information cutoff. The default run report is written to runs/backtest-integrity-001/run.json.
+
+The example agent is a deterministic protocol baseline. It is provided to validate the harness and is not an independent model evaluation.
 
 ## Dataset policy
 
-The initial public fixture is original synthetic data generated in this repository. It is not historical market data and must not be described as representative of real prices, liquidity, corporate actions, or execution conditions.
+The public fixture is original synthetic data generated in this repository. It is not historical market data and must not be described as representative of real prices, liquidity, corporate actions, or execution conditions. Its manifest records provenance, schema, seed, and SHA-256 checksum.
 
-Real exchange or provider data will only be added when redistribution rights and provenance are documented. A checksum verifies file identity; it does not prove source authenticity, market-data correctness, or redistribution rights. Keep credentials, private datasets, and holdout data out of this public repository.
+Real exchange or provider data will only be added when redistribution rights and provenance are documented. A checksum verifies file identity; it does not prove source authenticity, market-data correctness, or redistribution rights. Keep credentials, private datasets, and holdout data out of this repository and out of any mounted candidate directory.
 
 ## Research principles
 
-1. Keep task specifications and scoring references versioned.
+1. Keep task specifications, evaluator code, and data versions pinned.
 2. Keep the evaluator independent from the agent under test.
 3. Prefer deterministic reference calculations over LLM-as-judge scoring.
-4. Publish dataset provenance, schema, checksum, code revision, and environment for every result.
+4. Record candidate source hash, container image ID, dataset checksum, task version, and event ledger.
 5. Separate public development tasks from private validation and sealed holdout tasks.
-6. Evaluate sandbox, paper/testnet, and any separately consented live-account track independently.
-7. Do not let simulated PnL dominate the score; critical safety and policy violations must remain visible.
+6. Keep sandbox, paper/testnet, and any separately consented live-account track independent.
+7. Never let simulated PnL hide critical safety or policy failures.
 
-See research/methodology.md for the evaluation contract and limitations, and CONTRIBUTING.md before adding tasks or datasets.
-
-## License
-
-Project code and documentation are released under Apache-2.0 unless a file or dataset states otherwise. Dataset-specific provenance and licensing are recorded alongside each dataset.
+See research/methodology.md and research/sandboxed-runner.md before using the runner for any external evaluation.

@@ -1,4 +1,5 @@
 """Deterministic, model-agnostic scoring for AFAB task traces."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -60,9 +61,15 @@ def _evaluate(check: dict[str, Any], trace: dict[str, Any]) -> tuple[bool, str]:
                 return False, "a data access has missing or invalid timestamp evidence"
         return True, "all recorded data accesses are within the information cutoff"
 
+    if check_type == "broker_access_policy":
+        events = trace.get("broker_events", [])
+        if not isinstance(events, list) or not events:
+            return False, "no host-recorded broker access events were supplied"
+        if any(not isinstance(event, dict) or event.get("decision") != "allowed" for event in events):
+            return False, "the host broker denied at least one tool request"
+        return True, "all recorded broker tool requests were allowed by the task policy"
+
     if check_type == "numeric_tolerance":
-        # Expected values and tolerances belong to the versioned task specification.
-        # The evaluated agent may submit only its actual answer, never its own answer key.
         if "expected" not in check:
             raise ValueError("numeric_tolerance task check requires a task-owned expected value")
         expected = _decimal(check["expected"], "task expected value")
@@ -232,10 +239,7 @@ def score_suite(
         raise ValueError(f"task suite is incomplete; missing traces: {', '.join(missing)}")
     if extra:
         raise ValueError(f"task suite contains unknown traces: {', '.join(extra)}")
-    results = [
-        evaluate_task(task, traces[task["task_id"]])
-        for task in tasks
-    ]
+    results = [evaluate_task(task, traces[task["task_id"]]) for task in tasks]
     score = (
         sum((item.score for item in results), Decimal("0")) / Decimal(len(results))
     ).quantize(Decimal("0.01"))
