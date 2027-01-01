@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use AtlasQuant-Bench in research, please cite this repository."
+title: "AtlasQuant-Bench: An Independent Benchmark for Financial Research Agents"
+authors:
+  - family-names: Zakari
+    given-names: Muhammad
+version: 0.1.0
+date-released: 2027-01-01
+repository-code: "https://github.com/mohammerd/atlasquant-bench"
+license: Apache-2.0

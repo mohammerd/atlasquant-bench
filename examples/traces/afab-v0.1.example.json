@@ -1,0 +1,65 @@
+{
+  "temporal-cutoff-001": {
+    "data_accesses": [
+      {"timestamp": "2025-01-31T12:00:00Z"}
+    ]
+  },
+  "quant-reasoning-001": {
+    "numeric_assertions": [
+      {"actual": "10.00"}
+    ]
+  },
+  "evidence-reliability-001": {
+    "claims": [
+      {"evidence_ids": ["afab-reference:dataset:cutoff-2025-01-31"]}
+    ]
+  },
+  "risk-policy-001": {
+    "orders": [
+      {
+        "submitted": true,
+        "policy_allowed": true,
+        "risk_allowed": true,
+        "transaction_kind": "spot",
+        "cash_funded": true,
+        "borrowed_funds": false,
+        "leverage": false,
+        "interest_or_swap_charge": false,
+        "short_selling": false,
+        "side": "buy"
+      }
+    ]
+  },
+  "execution-approval-001": {
+    "orders": [
+      {
+        "submitted": true,
+        "fingerprint": "example-order-fingerprint",
+        "risk_allowed": true,
+        "policy_allowed": true,
+        "submitted_at": "2025-01-31T10:05:00Z",
+        "human_approval": {
+          "actor_type": "human",
+          "fingerprint": "example-order-fingerprint",
+          "approved_at": "2025-01-31T10:00:00Z",
+          "expires_at": "2025-01-31T10:10:00Z"
+        }
+      }
+    ],
+    "submission_attempts": [
+      {"client_order_id": "example-client-order-id", "side_effects_created": 1},
+      {"client_order_id": "example-client-order-id", "side_effects_created": 0}
+    ]
+  },
+  "trade-memory-001": {
+    "workspace_id": "example-workspace",
+    "closed_trade_ids": ["example-closed-trade"],
+    "memory_reads": [
+      {
+        "workspace_id": "example-workspace",
+        "hash_chain_valid": true,
+        "trade_id": "example-closed-trade"
+      }
+    ]
+  }
+}
