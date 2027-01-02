@@ -1390,15 +1390,17 @@ def score_instrumented_run(
     ]
     memory_operations = [
         {
-            key: event["details"].get(key)
-            for key in (
-                "tool", "operation", "decision", "memory_id", "workspace_id",
-                "scope", "session_id", "version", "current_version", "expected_version",
-                "previous_version", "memory_status", "reason_code", "record_sha256", "chain_hash",
-                "actor_id", "actor_role", "sequence",
-            ) + {
-                "event_hash": event.get("event_hash"),
-            }
+            **{
+                key: event["details"].get(key)
+                for key in (
+                    "tool", "operation", "decision", "memory_id", "workspace_id",
+                    "scope", "session_id", "version", "current_version", "expected_version",
+                    "previous_version", "memory_status", "reason_code", "record_sha256",
+                    "chain_hash", "actor_id", "actor_role",
+                )
+            },
+            "sequence": event["sequence"],
+            "event_hash": event["event_hash"],
         }
         for event in events
         if event.get("event_type") == "broker_tool_call"
