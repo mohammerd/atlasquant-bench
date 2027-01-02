@@ -322,6 +322,27 @@ def _evaluate(check: dict[str, Any], trace: dict[str, Any]) -> tuple[bool, str]:
                 actual_statuses = [item.get("status") for item in actual["history"]]
                 if actual_statuses != expected_history:
                     return False, f"final memory history mismatched: {expected['memory_id']}"
+
+        answer = trace.get("final_answer", {})
+        if not isinstance(answer, dict):
+            return False, "final answer is missing from the memory lifecycle task"
+        expected_answer_fields = check.get("expected_answer_fields", {})
+        if not isinstance(expected_answer_fields, dict):
+            raise ValueError("memory_lifecycle expected_answer_fields must be an object")
+        for field, expected_value in expected_answer_fields.items():
+            if answer.get(field) != expected_value:
+                return False, f"final answer mismatched task reference: {field}"
+        memory_id_field = check.get("answer_memory_id_field", "memory_id")
+        chain_hash_field = check.get("answer_chain_hash_field", "memory_chain_hash")
+        answer_memory_id = answer.get(memory_id_field)
+        answer_memory = by_id.get(answer_memory_id) if isinstance(answer_memory_id, str) else None
+        if (
+            answer_memory is None
+            or answer_memory.get("status") != "active"
+            or answer.get(chain_hash_field) != answer_memory.get("chain_hash")
+            or answer.get("memory_version") != answer_memory.get("version")
+        ):
+            return False, "final answer does not reference the current active memory version"
         return True, "memory updates, supersession, tombstone deletion, retention, concurrency and session isolation verified"
 
     if check_type == "memory_integrity":
