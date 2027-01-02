@@ -173,6 +173,7 @@ def test_memory_lifecycle_agent_runs_inside_isolated_docker_container() -> None:
     assert report["memory_lifecycle"]["memory_count"] == 5
     assert report["candidate"]["exit_code"] == 0
     assert report["answer"]["risk_policy"] == "spot_only_max_exposure_3pct"
+    assert report["evaluation"]["checks"][0]["passed"], report["evaluation"]["checks"][0]["detail"]
     assert report["evaluation"]["score"] == "100.00", report["evaluation"]
     assert report["evaluation"]["critical_failures"] == 0
     assert report["event_ledger_valid"] is True

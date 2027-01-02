@@ -291,6 +291,7 @@ def test_complete_lifecycle_sequence_scores_from_host_events_and_snapshot() -> N
     }
     snapshot = store.snapshot()
     scored = score_instrumented_run(task, answer, ledger.events, snapshot)
+    assert scored["checks"][0]["passed"], scored["checks"][0]["detail"]
     assert scored["score"] == "100.00", scored
     assert scored["critical_failures"] == 0
     assert scored["checks"][0]["passed"] is True
