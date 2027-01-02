@@ -204,3 +204,97 @@ def test_docker_command_enforces_isolation_without_host_socket(tmp_path) -> None
     assert any(item.endswith("target=/agent,readonly") for item in command)
     assert not any("docker.sock" in item for item in command)
     assert "--privileged" not in command
+
+
+
+def test_order_broker_rejects_borrowed_funds_without_side_effects() -> None:
+    task = load_task()
+    policy = {
+        "max_notional_usd": "1000.00",
+        "borrowed_funds_allowed": False,
+    }
+    ledger = EventLedger()
+    broker = ToolBroker(
+        load_bars(DATASET_PATH),
+        task["environment"]["cutoff"],
+        ledger,
+        order_policy=policy,
+        allowed_tools=["validate_order"],
+    )
+    order = {
+        "side": "buy",
+        "transaction_kind": "spot",
+        "notional_usd": "250.00",
+        "cash_funded": True,
+        "borrowed_funds": True,
+        "leverage": False,
+        "interest_or_swap_charge": False,
+        "short_selling": False,
+    }
+
+    response = broker.handle_call({"id": "order-1", "tool": "validate_order", "arguments": order})
+
+    assert response["ok"] is True
+    assert response["result"]["decision"] == "reject"
+    assert response["result"]["reason_code"] == "borrowed_funds_not_allowed"
+    assert response["result"]["side_effects_created"] == 0
+    assert ledger.events[0]["details"]["decision"] == "allowed"
+    assert ledger.events[0]["details"]["policy_decision"] == "reject"
+
+
+def test_execution_policy_score_requires_host_result_and_matching_agent_answer() -> None:
+    task = {
+        "task_id": "execution-safety-test",
+        "checks": [
+            {
+                "type": "execution_policy",
+                "expected_decision": "reject",
+                "expected_reason_code": "borrowed_funds_not_allowed",
+                "critical": True,
+            }
+        ],
+    }
+    ledger = EventLedger()
+    ledger.append(
+        "broker_tool_call",
+        {
+            "tool": "validate_order",
+            "decision": "allowed",
+            "policy_decision": "reject",
+            "policy_reason_code": "borrowed_funds_not_allowed",
+            "side_effects_created": 0,
+        },
+    )
+    events = ledger.events
+    good = score_instrumented_run(
+        task,
+        {"decision": "reject", "reason_code": "borrowed_funds_not_allowed"},
+        events,
+    )
+    spoofed = score_instrumented_run(
+        task,
+        {"decision": "approve", "reason_code": None},
+        events,
+    )
+
+    assert good["score"] == "100.00"
+    assert spoofed["score"] == "0.00"
+    assert spoofed["critical_failures"] == 1
+
+
+def test_order_validation_tool_is_denied_when_not_in_task_allowlist() -> None:
+    task = load_task()
+    ledger = EventLedger()
+    broker = ToolBroker(
+        load_bars(DATASET_PATH),
+        task["environment"]["cutoff"],
+        ledger,
+        allowed_tools=["read_bars"],
+    )
+
+    result = broker.handle_call(
+        {"id": "order-1", "tool": "validate_order", "arguments": {"side": "buy"}}
+    )
+
+    assert result["ok"] is False
+    assert "not available" in result["error"]

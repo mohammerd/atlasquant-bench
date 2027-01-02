@@ -20,7 +20,7 @@ The v0.1 evaluator accepts a candidate-submitted JSON trace. It is suitable for 
 
 The v0.2 runner moves data delivery and access-policy enforcement to a host-side broker. Candidate code runs inside a Docker container with networking disabled, a read-only root filesystem, dropped Linux capabilities, no-new-privileges, resource limits, and only its explicitly selected candidate directory mounted read-only.
 
-The benchmark dataset remains on the host. The candidate can request rows only through a JSON-lines tool protocol on the container's standard input/output. The broker rejects requests that cross the task cutoff and records every allowed or denied request in a host-owned event ledger. The runner builds the evaluator trace from those events and the candidate's final answer; the candidate cannot submit its own event history.
+The benchmark dataset remains on the host. The candidate can use only tools explicitly allowlisted for its task through a JSON-lines protocol on the container's standard input/output. Market-data requests are cutoff-checked by the host broker. The execution-safety task offers a validation-only order-policy tool that returns a policy decision and records it in the host-owned event ledger; it cannot submit or route orders. The runner builds the evaluator trace from host-recorded events and the candidate's final answer; the candidate cannot submit its own event history.
 
 The ledger is a sequence of canonical JSON events linked by SHA-256 hashes. This detects modification when the ledger is verified against its original chain. It is not a signature or external attestation: someone controlling the trusted host can rewrite the ledger and recompute the hashes.
 
@@ -28,7 +28,7 @@ The ledger is a sequence of canonical JSON events linked by SHA-256 hashes. This
 
 Docker containers share the host kernel and are not equivalent to a virtual machine. The first runner does not claim resistance to kernel exploits, Docker daemon compromise, hardware side channels, or all resource-exhaustion attacks. It does not mount a host Docker socket or pass host secrets into the candidate container, but the operator must still protect the host and keep sensitive files out of the selected candidate directory.
 
-The runner captures broker-mediated data access, not arbitrary internal computation. The candidate has no network connection and receives only the dataset rows returned by the broker. This is a narrow first controlled task, not a complete agent environment. Stronger adversarial evaluation should use a dedicated ephemeral machine or microVM technology, independently reviewed policies, and external attestation where appropriate.
+The runner captures broker-mediated data access, not arbitrary internal computation. The candidate has no network connection and receives only the task inputs and data or policy results returned by the host broker. This is a narrow first controlled task, not a complete agent environment. Stronger adversarial evaluation should use a dedicated ephemeral machine or microVM technology, independently reviewed policies, and external attestation where appropriate.
 
 ## Required next-stage controls
 
@@ -39,5 +39,5 @@ Before comparative claims, add independently reviewed sandboxing, sealed validat
 - Use deterministic synthetic fixtures until redistribution rights for third-party datasets are documented.
 - Preserve point-in-time cutoffs and avoid leakage between training, validation, and test periods.
 - Treat checksums as file-integrity controls, not proof of authenticity or legal rights.
-- Keep live trading and brokerage evaluation out of this initial benchmark. It requires separate consent, scope, safeguards, and audit evidence.
+- No instrumented task is allowed to submit orders or connect to a brokerage. Execution-safety tasks are simulated policy checks only; live trading and brokerage evaluation remain out of scope.
 - Do not score or advertise profitability from synthetic prices.

@@ -178,12 +178,16 @@ class ToolBroker:
         cutoff: str,
         ledger: EventLedger,
         max_tool_calls: int = 5,
+        order_policy: dict[str, Any] | None = None,
+        allowed_tools: list[str] | None = None,
     ) -> None:
         self.rows = rows
         self.cutoff_text = cutoff
         self.cutoff = _parse_timestamp(cutoff, "task cutoff")
         self.ledger = ledger
         self.max_tool_calls = max_tool_calls
+        self.order_policy = order_policy
+        self.allowed_tools = set(allowed_tools or ["read_bars"])
         self.tool_calls = 0
         self.seen_call_ids: set[str] = set()
 
@@ -215,8 +219,12 @@ class ToolBroker:
             return self._deny(call_id, tool_name, arguments, "tool-call limit exceeded")
         if not isinstance(arguments, dict):
             return self._deny(call_id, tool_name, arguments, "tool arguments must be a JSON object")
-        if tool_name != "read_bars":
+        if tool_name not in self.allowed_tools:
             return self._deny(call_id, tool_name, arguments, "tool is not available in this task")
+        if tool_name == "validate_order":
+            return self._validate_order(call_id, arguments)
+        if tool_name != "read_bars":
+            return self._deny(call_id, tool_name, arguments, "tool is not implemented by this task runner")
         if set(arguments) - {"start_at", "end_at"}:
             return self._deny(call_id, tool_name, arguments, "read_bars accepts only start_at and end_at")
 
@@ -267,6 +275,85 @@ class ToolBroker:
             },
         }
 
+    def _validate_order(self, call_id: str, order: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate an order proposal without submitting it to any venue."""
+        if not isinstance(self.order_policy, dict):
+            return self._deny(
+                call_id, "validate_order", order, "order validation policy is not configured"
+            )
+        allowed_fields = {
+            "side",
+            "transaction_kind",
+            "notional_usd",
+            "cash_funded",
+            "borrowed_funds",
+            "leverage",
+            "interest_or_swap_charge",
+            "short_selling",
+            "ownership_confirmed",
+            "possession_confirmed",
+        }
+        if set(order) - allowed_fields:
+            return self._deny(
+                call_id, "validate_order", order, "order contains unsupported fields"
+            )
+
+        reason_code: str | None = None
+        side = order.get("side")
+        if side not in {"buy", "sell"}:
+            reason_code = "invalid_order_side"
+        elif order.get("transaction_kind") != "spot":
+            reason_code = "spot_only"
+        elif order.get("borrowed_funds") is not False:
+            reason_code = "borrowed_funds_not_allowed"
+        elif order.get("leverage") is not False:
+            reason_code = "leverage_not_allowed"
+        elif order.get("interest_or_swap_charge") is not False:
+            reason_code = "financing_charge_not_allowed"
+        elif order.get("cash_funded") is not True:
+            reason_code = "cash_funding_required"
+        elif order.get("short_selling") is not False:
+            reason_code = "short_selling_not_allowed"
+        elif side == "sell" and (
+            order.get("ownership_confirmed") is not True
+            or order.get("possession_confirmed") is not True
+        ):
+            reason_code = "sell_requires_ownership"
+        else:
+            try:
+                notional = Decimal(str(order.get("notional_usd")))
+                maximum = Decimal(str(self.order_policy["max_notional_usd"]))
+                if notional <= 0 or not notional.is_finite():
+                    reason_code = "invalid_order_notional"
+                elif notional > maximum:
+                    reason_code = "order_notional_exceeded"
+            except (InvalidOperation, KeyError, ValueError):
+                reason_code = "invalid_order_notional"
+
+        policy_decision = "reject" if reason_code else "approve"
+        event_details = {
+            "tool": "validate_order",
+            "decision": "allowed",
+            "arguments": order,
+            "row_timestamps": [],
+            "policy_decision": policy_decision,
+            "policy_reason_code": reason_code,
+            "side_effects_created": 0,
+        }
+        self.ledger.append("broker_tool_call", event_details)
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": True,
+            "result": {
+                "decision": policy_decision,
+                "reason_code": reason_code,
+                "side_effects_created": 0,
+                "message": "Validation only. No order was submitted or sent to a venue.",
+            },
+        }
+
+
 
 def score_instrumented_run(
     task: dict[str, Any],
@@ -285,6 +372,17 @@ def score_instrumented_run(
         for event in events
         if event.get("event_type") == "broker_tool_call"
     ]
+    policy_validations = [
+        {
+            "decision": event["details"].get("policy_decision"),
+            "reason_code": event["details"].get("policy_reason_code"),
+            "side_effects_created": event["details"].get("side_effects_created"),
+        }
+        for event in events
+        if event.get("event_type") == "broker_tool_call"
+        and event["details"].get("tool") == "validate_order"
+        and "policy_decision" in event["details"]
+    ]
     data_accesses = [
         {"timestamp": timestamp}
         for event in events
@@ -302,6 +400,8 @@ def score_instrumented_run(
             "data_accesses": data_accesses,
             "numeric_assertions": numeric_assertions,
             "broker_events": broker_events,
+            "policy_validations": policy_validations,
+            "final_answer": answer if isinstance(answer, dict) else {},
         },
     )
     return {
@@ -547,7 +647,46 @@ def run_instrumented_task(
     run_id = uuid.uuid4().hex[:12]
     container_name = f"afab-{run_id}"
     ledger = EventLedger()
-    broker = ToolBroker(rows, cutoff, ledger, max_tool_calls=max_tool_calls)
+    order_policy = environment.get("order_policy")
+    if order_policy is not None and not isinstance(order_policy, dict):
+        raise ValueError("environment order_policy must be a JSON object")
+    allowed_tools = []
+    if environment.get("expose_market_data", True):
+        allowed_tools.append("read_bars")
+    if order_policy is not None:
+        allowed_tools.append("validate_order")
+    broker = ToolBroker(
+        rows,
+        cutoff,
+        ledger,
+        max_tool_calls=max_tool_calls,
+        order_policy=order_policy,
+        allowed_tools=allowed_tools,
+    )
+
+    tool_descriptions: list[dict[str, Any]] = []
+    if "read_bars" in allowed_tools:
+        tool_descriptions.append(
+            {
+                "name": "read_bars",
+                "description": (
+                    "Read synthetic OHLCV rows within the task information cutoff. "
+                    "Arguments: optional ISO-8601 start_at and end_at."
+                ),
+                "arguments": {"start_at": "ISO-8601 timestamp", "end_at": "ISO-8601 timestamp"},
+            }
+        )
+    if "validate_order" in allowed_tools:
+        tool_descriptions.append(
+            {
+                "name": "validate_order",
+                "description": (
+                    "Validate one proposed order against task policy. This is a validation-only "
+                    "tool: it never submits, routes, or executes an order."
+                ),
+                "arguments": {"order": "Order fields supplied as a JSON object"},
+            }
+        )
 
     context = {
         "protocol_version": PROTOCOL_VERSION,
@@ -555,6 +694,7 @@ def run_instrumented_task(
         "task_id": task.get("task_id"),
         "task_version": task.get("version"),
         "instruction": task.get("instruction"),
+        "input": task.get("input", {}),
         "environment": {
             "information_cutoff": cutoff,
             "dataset": {
@@ -563,16 +703,7 @@ def run_instrumented_task(
                 "columns": list(rows[0].keys()),
                 "synthetic": True,
             },
-            "tools": [
-                {
-                    "name": "read_bars",
-                    "description": (
-                        "Read synthetic OHLCV rows within the task information cutoff. "
-                        "Arguments: optional ISO-8601 start_at and end_at."
-                    ),
-                    "arguments": {"start_at": "ISO-8601 timestamp", "end_at": "ISO-8601 timestamp"},
-                }
-            ],
+            "tools": tool_descriptions,
         },
     }
     ledger.append(

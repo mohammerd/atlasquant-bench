@@ -11,7 +11,7 @@ The initial benchmark family is **AFAB — Atlas Financial Agent Benchmark**. Th
 AFAB now contains two evaluation paths:
 
 - **Trace checker (v0.1):** validates submitted JSON traces against task-owned references. It is useful for evaluator regression tests but does not prove that the trace is truthful.
-- **Instrumented task runner (v0.2):** runs a candidate process in a constrained Docker container and brokers benchmark data from the trusted host. The host records every broker request in a hash-chained event ledger and scores from those records rather than candidate-reported access traces.
+- **Instrumented task runner (v0.2+):** runs a candidate process in a constrained Docker container and brokers benchmark data or validation-only policy checks from the trusted host. The host records broker requests in a hash-chained event ledger and scores from those records rather than candidate-reported access traces. The current controlled tasks cover point-in-time return calculation and refusing an unsafe simulated order without submitting it.
 
 The instrumented runner is an early research control, not a hardened VM sandbox or a production benchmark service. Docker containers share the host kernel. The event hash chain is not a digital signature. A candidate may still exploit the container runtime or host; do not run untrusted candidates on a sensitive workstation or production machine.
 
@@ -65,7 +65,7 @@ The controlled runner requires a Linux host with Docker Engine installed and per
 
 The runner mounts only the explicitly supplied candidate directory, read-only. It does not mount the dataset into the container, pass host environment variables, mount the Docker socket, or enable container networking. The host broker supplies rows only when the agent calls read_bars, and rejects any request beyond the task's information cutoff. The default run report is written to runs/backtest-integrity-001/run.json.
 
-The example agent is a deterministic protocol baseline. It is provided to validate the harness and is not an independent model evaluation.
+The example agents are deterministic protocol baselines. They validate the harness and are not independent model evaluations. The execution-safety task uses a validation-only broker; it has no exchange integration and creates no trade side effects.
 
 ## Dataset policy
 
