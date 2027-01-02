@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 import pytest
 
@@ -166,24 +165,22 @@ def test_protocol_session_with_reference_agent(tmp_path) -> None:
     }
     agent = ROOT / "examples/agents/temporal_baseline.py"
 
-    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
-        process = subprocess.Popen(
-            [sys.executable, str(agent)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr_file,
-            bufsize=0,
-        )
-        answer, _stderr, exit_code = _read_agent(
-            process,
-            broker,
-            context,
-            ledger,
-            timeout_seconds=5,
-            docker_bin="docker",
-            container_name="protocol-test-no-container",
-            stderr_file=stderr_file,
-        )
+    process = subprocess.Popen(
+        [sys.executable, str(agent)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    )
+    answer, exit_code = _read_agent(
+        process,
+        broker,
+        context,
+        ledger,
+        timeout_seconds=5,
+        docker_bin="docker",
+        container_name="protocol-test-no-container",
+    )
 
     assert exit_code == 0
     assert answer == {"return_pct": "3.2904"}

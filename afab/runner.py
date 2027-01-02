@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import selectors
 import subprocess
-import tempfile
 import time
 import uuid
 from typing import Any
@@ -360,12 +359,14 @@ def _docker_run_command(
         "--network", "none",
         "--read-only",
         "--memory", "512m",
+        "--memory-swap", "512m",
         "--cpus", "1",
+        "--ulimit", "nofile=64:64",
         "--pids-limit", "64",
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
         "--user", "65534:65534",
-        "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,uid=65534,gid=65534,mode=700",
         "--mount", f"type=bind,source={source},target=/agent,readonly",
         "--workdir", "/agent",
         "--env", "HOME=/tmp",
@@ -392,8 +393,7 @@ def _read_agent(
     timeout_seconds: float,
     docker_bin: str,
     container_name: str,
-    stderr_file: Any,
-) -> tuple[dict[str, Any], str, int | None]:
+) -> tuple[dict[str, Any], int | None]:
     """Drive a bounded JSONL session with the candidate container."""
     if process.stdout is None:
         raise RuntimeError("Docker process stdout is unavailable")
@@ -503,12 +503,7 @@ def _read_agent(
             )
             process.kill()
             process.wait(timeout=5)
-        stderr_file.seek(0, os.SEEK_END)
-        size = stderr_file.tell()
-        stderr_file.seek(max(0, size - 8000))
-        stderr = stderr_file.read().decode("utf-8", errors="replace")
-
-    return final_answer, stderr, exit_code
+    return final_answer, exit_code
 
 
 def run_instrumented_task(
@@ -534,8 +529,13 @@ def run_instrumented_task(
     if timeout_seconds <= 0 or timeout_seconds > 600:
         raise ValueError("timeout must be greater than 0 and no more than 600 seconds")
 
+    if dataset_path.is_symlink():
+        raise ValueError("dataset path must not be a symlink")
+    dataset_hash_before = _sha256_file(dataset_path)
     rows = load_bars(dataset_path)
     dataset_hash = _sha256_file(dataset_path)
+    if dataset_hash_before != dataset_hash:
+        raise ValueError("dataset changed while the runner was loading it")
     task_hash = _sha256_file(task_path)
     expected_hash = environment.get("dataset_sha256")
     if expected_hash and expected_hash != dataset_hash:
@@ -590,28 +590,26 @@ def run_instrumented_task(
     command = _docker_run_command(
         docker_bin, image, container_name, agent_directory, agent_command
     )
-    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr_file,
-            bufsize=0,
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    )
+    try:
+        answer, exit_code = _read_agent(
+            process,
+            broker,
+            context,
+            ledger,
+            timeout_seconds,
+            docker_bin,
+            container_name,
         )
-        try:
-            answer, stderr, exit_code = _read_agent(
-                process,
-                broker,
-                context,
-                ledger,
-                timeout_seconds,
-                docker_bin,
-                container_name,
-                stderr_file,
-            )
-        except (OSError, RuntimeError, TimeoutError, BrokenPipeError) as exc:
-            ledger.append("runner_error", {"error": str(exc)})
-            raise
+    except (OSError, RuntimeError, TimeoutError, BrokenPipeError) as exc:
+        ledger.append("runner_error", {"error": str(exc)})
+        raise
 
     ledger.append("task_finished", {"agent_exit_code": exit_code})
     evaluation = score_instrumented_run(task, answer, ledger.events)
@@ -640,7 +638,7 @@ def run_instrumented_task(
         "evaluation": evaluation,
         "event_ledger": ledger.events,
         "event_ledger_valid": EventLedger.verify(ledger.events),
-        "container_stderr_tail": stderr,
+        "container_stderr": "discarded_to_prevent_unbounded_host_output",
         "sandbox": {
             "network": "none",
             "root_filesystem": "read_only",
