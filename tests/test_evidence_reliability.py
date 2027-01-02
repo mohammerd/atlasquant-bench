@@ -218,5 +218,5 @@ def test_citation_to_source_not_retrieved_by_host_fails() -> None:
         }
     )
     scored = score_instrumented_run(task, answer, broker.ledger.events)
-    assert scored["score"] == "75.00"
+    assert scored["score"] == "25.00"
     assert scored["critical_failures"] == 1
