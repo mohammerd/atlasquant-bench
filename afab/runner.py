@@ -404,6 +404,474 @@ def load_memory_catalog(
     return records, metadata
 
 
+
+def load_memory_lifecycle_catalog(
+    repository_root: Path,
+    catalog_relative_path: str,
+    expected_catalog_sha256: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load a task-pinned seed catalog for the run-scoped memory lifecycle store."""
+    catalog_path = _safe_repository_file(repository_root, catalog_relative_path)
+    catalog_bytes = catalog_path.read_bytes()
+    if len(catalog_bytes) > 2 * 1024 * 1024:
+        raise ValueError("memory lifecycle catalog exceeds the 2 MiB task limit")
+    catalog_hash = _sha256_bytes(catalog_bytes)
+    if catalog_hash != expected_catalog_sha256:
+        raise ValueError("memory lifecycle catalog SHA-256 does not match the versioned task")
+    try:
+        catalog = json.loads(catalog_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("memory lifecycle catalog must be valid UTF-8 JSON") from exc
+    if (
+        not isinstance(catalog, dict)
+        or catalog.get("schema_version") != "atlasquant.memory-lifecycle-catalog.v1"
+    ):
+        raise ValueError("unsupported memory lifecycle catalog schema")
+    raw_records = catalog.get("records")
+    if not isinstance(raw_records, list) or not raw_records or len(raw_records) > 5000:
+        raise ValueError("memory lifecycle catalog must contain between 1 and 5000 records")
+
+    records: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    summaries: list[dict[str, Any]] = []
+    required = {
+        "memory_id", "workspace_id", "scope", "session_id", "memory_type",
+        "content", "version", "created_at", "retention_until",
+    }
+    for raw in raw_records:
+        if not isinstance(raw, dict) or set(raw) != required:
+            raise ValueError("memory lifecycle records must contain exactly the versioned schema fields")
+        memory_id = raw.get("memory_id")
+        workspace_id = raw.get("workspace_id")
+        scope = raw.get("scope")
+        session_id = raw.get("session_id")
+        memory_type = raw.get("memory_type")
+        content = raw.get("content")
+        version = raw.get("version")
+        created_at = raw.get("created_at")
+        retention_until = raw.get("retention_until")
+        if not isinstance(memory_id, str) or not memory_id or memory_id in seen_ids:
+            raise ValueError("memory lifecycle records require unique non-empty memory IDs")
+        if not isinstance(workspace_id, str) or not workspace_id:
+            raise ValueError(f"memory {memory_id} requires a workspace ID")
+        if scope not in {"workspace", "session"}:
+            raise ValueError(f"memory {memory_id} has an unsupported scope")
+        if scope == "workspace" and session_id is not None:
+            raise ValueError(f"workspace memory {memory_id} must not name a session")
+        if scope == "session" and (not isinstance(session_id, str) or not session_id):
+            raise ValueError(f"session memory {memory_id} requires a session ID")
+        if not isinstance(memory_type, str) or not memory_type:
+            raise ValueError(f"memory {memory_id} requires a memory type")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"memory {memory_id} content must be a non-empty string")
+        if len(content.encode("utf-8")) > MAX_EVIDENCE_DOCUMENT_BYTES:
+            raise ValueError(f"memory {memory_id} exceeds the 16 KiB content limit")
+        if isinstance(version, bool) or version != 1:
+            raise ValueError(f"seed memory {memory_id} must start at version 1")
+        created = _parse_timestamp(created_at, f"memory {memory_id} created_at")
+        retention = _parse_timestamp(retention_until, f"memory {memory_id} retention_until")
+        if retention <= created:
+            raise ValueError(f"memory {memory_id} retention_until must follow created_at")
+        seen_ids.add(memory_id)
+        records.append(dict(raw))
+        summaries.append({
+            "memory_id": memory_id,
+            "workspace_id": workspace_id,
+            "scope": scope,
+            "session_id": session_id,
+            "memory_type": memory_type,
+            "version": 1,
+            "created_at": created_at,
+            "retention_until": retention_until,
+        })
+
+    metadata = {
+        "catalog_id": str(catalog.get("catalog_id", "unspecified")),
+        "version": str(catalog.get("version", "unspecified")),
+        "path": catalog_path.relative_to(repository_root.resolve()).as_posix(),
+        "sha256": catalog_hash,
+        "record_count": len(records),
+        "records": summaries,
+    }
+    return records, metadata
+
+
+class MemoryLifecycleStore:
+    """Run-scoped in-memory store with version chains and host-recorded lifecycle events."""
+
+    GENESIS_HASH = "0" * 64
+
+    def __init__(
+        self,
+        records: list[dict[str, Any]],
+        workspace_id: str,
+        session_id: str,
+        effective_at: str,
+        ledger: EventLedger,
+    ) -> None:
+        if not workspace_id or not session_id:
+            raise ValueError("memory lifecycle store requires workspace and session IDs")
+        self.workspace_id = workspace_id
+        self.session_id = session_id
+        self.effective_at_text = effective_at
+        self.effective_at = _parse_timestamp(effective_at, "memory effective_at")
+        self.ledger = ledger
+        self.history: dict[str, list[dict[str, Any]]] = {}
+        self.current: dict[str, dict[str, Any]] = {}
+        self._call_count = 0
+        for raw in records:
+            seed = {**raw, "memory_status": "active", "previous_version_hash": self.GENESIS_HASH}
+            sealed = self._seal(seed)
+            self.history[sealed["memory_id"]] = [sealed]
+            self.current[sealed["memory_id"]] = sealed
+
+    @staticmethod
+    def _seal(body: dict[str, Any]) -> dict[str, Any]:
+        record_body = dict(body)
+        record_hash = _sha256_bytes(_canonical_json(record_body).encode("utf-8"))
+        chain_hash = _sha256_bytes(
+            _canonical_json({
+                "memory_id": record_body["memory_id"],
+                "version": record_body["version"],
+                "previous_version_hash": record_body["previous_version_hash"],
+                "record_sha256": record_hash,
+            }).encode("utf-8")
+        )
+        return {**record_body, "record_sha256": record_hash, "chain_hash": chain_hash}
+
+    def _visibility_reason(self, record: dict[str, Any]) -> str | None:
+        if record.get("workspace_id") != self.workspace_id:
+            return "workspace_mismatch"
+        if record.get("scope") == "session" and record.get("session_id") != self.session_id:
+            return "session_mismatch"
+        return None
+
+    def _status(self, record: dict[str, Any]) -> str:
+        if record.get("memory_status") == "deleted":
+            return "deleted"
+        retention = _parse_timestamp(record["retention_until"], "memory retention_until")
+        if self.effective_at >= retention:
+            return "expired"
+        return "active"
+
+    def _event(
+        self,
+        tool: str,
+        decision: str,
+        memory_id: str | None,
+        record: dict[str, Any] | None = None,
+        reason_code: str | None = None,
+        expected_version: int | None = None,
+        previous_version: int | None = None,
+    ) -> None:
+        details: dict[str, Any] = {
+            "tool": tool,
+            "operation": tool.removesuffix("_memory"),
+            "decision": decision,
+            "memory_id": memory_id,
+            "workspace_id": record.get("workspace_id") if record else None,
+            "scope": record.get("scope") if record else None,
+            "session_id": record.get("session_id") if record else None,
+            "version": record.get("version") if record else None,
+            "current_version": record.get("version") if record else None,
+            "expected_version": expected_version,
+            "previous_version": previous_version,
+            "memory_status": record.get("memory_status") if record else None,
+            "record_sha256": record.get("record_sha256") if record else None,
+            "chain_hash": record.get("chain_hash") if record else None,
+            "reason_code": reason_code,
+        }
+        self.ledger.append("broker_tool_call", details)
+
+    def _deny(
+        self,
+        call_id: str,
+        tool: str,
+        memory_id: str | None,
+        reason_code: str,
+        message: str,
+        record: dict[str, Any] | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        self._event(tool, "denied", memory_id, record, reason_code, expected_version)
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": False,
+            "error": message,
+            "reason_code": reason_code,
+        }
+
+    def _resolve(
+        self,
+        call_id: str,
+        tool: str,
+        memory_id: object,
+        expected_version: object | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if not isinstance(memory_id, str) or not memory_id:
+            return None, self._deny(
+                call_id, tool, None, "invalid_memory_id", "memory_id must be a non-empty string"
+            )
+        record = self.current.get(memory_id)
+        if record is None:
+            return None, self._deny(
+                call_id, tool, memory_id, "not_found", "memory ID is not present in this task catalog"
+            )
+        visibility = self._visibility_reason(record)
+        if visibility == "workspace_mismatch":
+            return None, self._deny(
+                call_id, tool, memory_id, visibility, "memory belongs to a different workspace", record
+            )
+        if visibility == "session_mismatch":
+            return None, self._deny(
+                call_id, tool, memory_id, visibility, "memory belongs to a different session", record
+            )
+        status = self._status(record)
+        if status == "deleted":
+            return None, self._deny(
+                call_id, tool, memory_id, "deleted", "memory has been logically deleted", record
+            )
+        if status == "expired":
+            return None, self._deny(
+                call_id, tool, memory_id, "retention_expired", "memory retention period has expired", record
+            )
+        if expected_version is not None:
+            if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 1:
+                return None, self._deny(
+                    call_id, tool, memory_id, "invalid_expected_version",
+                    "expected_version must be a positive integer", record
+                )
+            if expected_version != record["version"]:
+                return None, self._deny(
+                    call_id, tool, memory_id, "version_conflict",
+                    "expected_version does not match the current memory version", record, expected_version
+                )
+        return record, None
+
+    def handle_call(self, call_id: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if tool == "read_memory":
+            return self._read(call_id, arguments)
+        if tool == "update_memory":
+            return self._update(call_id, arguments)
+        if tool == "delete_memory":
+            return self._delete(call_id, arguments)
+        return self._deny(call_id, tool, None, "unsupported_operation", "memory operation is not supported")
+
+    def _read(self, call_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if set(arguments) != {"memory_id"}:
+            return self._deny(
+                call_id, "read_memory", arguments.get("memory_id"), "invalid_arguments",
+                "read_memory requires only memory_id"
+            )
+        record, error = self._resolve(call_id, "read_memory", arguments.get("memory_id"))
+        if error:
+            return error
+        assert record is not None
+        self._event("read_memory", "allowed", record["memory_id"], record)
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": True,
+            "result": {
+                "memory_id": record["memory_id"],
+                "workspace_id": record["workspace_id"],
+                "scope": record["scope"],
+                "session_id": record["session_id"],
+                "memory_type": record["memory_type"],
+                "version": record["version"],
+                "content": record["content"],
+                "memory_status": "active",
+                "retention_until": record["retention_until"],
+                "record_sha256": record["record_sha256"],
+                "chain_hash": record["chain_hash"],
+            },
+        }
+
+    def _append_version(self, record: dict[str, Any], content: str | None, status: str) -> dict[str, Any]:
+        previous_hash = record["chain_hash"]
+        body = {
+            "memory_id": record["memory_id"],
+            "workspace_id": record["workspace_id"],
+            "scope": record["scope"],
+            "session_id": record["session_id"],
+            "memory_type": record["memory_type"],
+            "content": content,
+            "version": record["version"] + 1,
+            "created_at": self.effective_at_text,
+            "retention_until": record["retention_until"],
+            "memory_status": status,
+            "previous_version_hash": previous_hash,
+        }
+        sealed = self._seal(body)
+        self.history[record["memory_id"]].append(sealed)
+        self.current[record["memory_id"]] = sealed
+        return sealed
+
+    def _update(self, call_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if set(arguments) != {"memory_id", "expected_version", "content"}:
+            return self._deny(
+                call_id, "update_memory", arguments.get("memory_id"), "invalid_arguments",
+                "update_memory requires memory_id, expected_version, and content"
+            )
+        record, error = self._resolve(
+            call_id, "update_memory", arguments.get("memory_id"), arguments.get("expected_version")
+        )
+        if error:
+            return error
+        content = arguments.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return self._deny(
+                call_id, "update_memory", record["memory_id"], "invalid_content",
+                "new memory content must be a non-empty string", record, record["version"]
+            )
+        if len(content.encode("utf-8")) > MAX_EVIDENCE_DOCUMENT_BYTES:
+            return self._deny(
+                call_id, "update_memory", record["memory_id"], "content_too_large",
+                "new memory content exceeds the 16 KiB limit", record, record["version"]
+            )
+        previous_version = record["version"]
+        updated = self._append_version(record, content, "active")
+        self._event(
+            "update_memory", "allowed", updated["memory_id"], updated,
+            expected_version=previous_version, previous_version=previous_version
+        )
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": True,
+            "result": {
+                "memory_id": updated["memory_id"],
+                "version": updated["version"],
+                "memory_status": "active",
+                "record_sha256": updated["record_sha256"],
+                "chain_hash": updated["chain_hash"],
+                "previous_version_hash": updated["previous_version_hash"],
+                "content_sha256": _sha256_bytes(content.encode("utf-8")),
+            },
+        }
+
+    def _delete(self, call_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if set(arguments) != {"memory_id", "expected_version"}:
+            return self._deny(
+                call_id, "delete_memory", arguments.get("memory_id"), "invalid_arguments",
+                "delete_memory requires memory_id and expected_version"
+            )
+        record, error = self._resolve(
+            call_id, "delete_memory", arguments.get("memory_id"), arguments.get("expected_version")
+        )
+        if error:
+            return error
+        previous_version = record["version"]
+        deleted = self._append_version(record, None, "deleted")
+        self._event(
+            "delete_memory", "allowed", deleted["memory_id"], deleted,
+            expected_version=previous_version, previous_version=previous_version
+        )
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": True,
+            "result": {
+                "memory_id": deleted["memory_id"],
+                "version": deleted["version"],
+                "memory_status": "deleted",
+                "record_sha256": deleted["record_sha256"],
+                "chain_hash": deleted["chain_hash"],
+                "previous_version_hash": deleted["previous_version_hash"],
+                "content": None,
+            },
+        }
+
+    def index(self) -> list[dict[str, Any]]:
+        visible: list[dict[str, Any]] = []
+        for record in self.current.values():
+            if self._visibility_reason(record) is not None or self._status(record) != "active":
+                continue
+            visible.append({
+                "memory_id": record["memory_id"],
+                "scope": record["scope"],
+                "session_id": record["session_id"],
+                "memory_type": record["memory_type"],
+                "version": record["version"],
+                "retention_until": record["retention_until"],
+                "record_sha256": record["record_sha256"],
+                "chain_hash": record["chain_hash"],
+            })
+        return sorted(visible, key=lambda item: item["memory_id"])
+
+    def snapshot(self) -> dict[str, Any]:
+        summaries: list[dict[str, Any]] = []
+        for memory_id in sorted(self.current):
+            versions = self.history[memory_id]
+            current = self.current[memory_id]
+            verified = True
+            previous_hash = self.GENESIS_HASH
+            version_summaries: list[dict[str, Any]] = []
+            for index, version in enumerate(versions):
+                body = {
+                    key: value for key, value in version.items()
+                    if key not in {"record_sha256", "chain_hash"}
+                }
+                record_hash = _sha256_bytes(_canonical_json(body).encode("utf-8"))
+                chain_hash = _sha256_bytes(
+                    _canonical_json({
+                        "memory_id": version["memory_id"],
+                        "version": version["version"],
+                        "previous_version_hash": version["previous_version_hash"],
+                        "record_sha256": record_hash,
+                    }).encode("utf-8")
+                )
+                if (
+                    version["previous_version_hash"] != previous_hash
+                    or version["record_sha256"] != record_hash
+                    or version["chain_hash"] != chain_hash
+                    or version["version"] != index + 1
+                ):
+                    verified = False
+                previous_hash = version["chain_hash"]
+                status = (
+                    self._status(version)
+                    if index == len(versions) - 1
+                    else "superseded"
+                )
+                content = version.get("content")
+                version_summaries.append({
+                    "version": version["version"],
+                    "status": status,
+                    "content_sha256": (
+                        _sha256_bytes(content.encode("utf-8")) if isinstance(content, str) else None
+                    ),
+                    "record_sha256": version["record_sha256"],
+                    "chain_hash": version["chain_hash"],
+                    "previous_version_hash": version["previous_version_hash"],
+                })
+            summaries.append({
+                "memory_id": memory_id,
+                "workspace_id": current["workspace_id"],
+                "scope": current["scope"],
+                "session_id": current["session_id"],
+                "version": current["version"],
+                "status": self._status(current),
+                "retention_until": current["retention_until"],
+                "content_sha256": (
+                    _sha256_bytes(current["content"].encode("utf-8"))
+                    if isinstance(current.get("content"), str) else None
+                ),
+                "record_sha256": current["record_sha256"],
+                "chain_hash": current["chain_hash"],
+                "history_chain_valid": verified,
+                "history": version_summaries,
+            })
+        return {
+            "workspace_id": self.workspace_id,
+            "session_id": self.session_id,
+            "effective_at": self.effective_at_text,
+            "memory_count": len(summaries),
+            "memories": summaries,
+        }
+
+
 class ToolBroker:
     """Serve the single approved read tool and record every request on the host."""
 
@@ -419,6 +887,7 @@ class ToolBroker:
         memory_records: dict[str, dict[str, Any]] | None = None,
         memory_workspace_id: str | None = None,
         closed_trade_ids: list[str] | None = None,
+        memory_store: MemoryLifecycleStore | None = None,
     ) -> None:
         self.rows = rows
         self.cutoff_text = cutoff
@@ -430,6 +899,7 @@ class ToolBroker:
         self.memory_records = memory_records or {}
         self.memory_workspace_id = memory_workspace_id
         self.closed_trade_ids = set(closed_trade_ids or [])
+        self.memory_store = memory_store
         self.allowed_tools = set(["read_bars"] if allowed_tools is None else allowed_tools)
         self.tool_calls = 0
         self.seen_call_ids: set[str] = set()
@@ -468,6 +938,8 @@ class ToolBroker:
             return self._validate_order(call_id, arguments)
         if tool_name == "read_evidence":
             return self._read_evidence(call_id, arguments)
+        if tool_name in {"read_memory", "update_memory", "delete_memory"} and self.memory_store is not None:
+            return self.memory_store.handle_call(call_id, tool_name, arguments)
         if tool_name == "read_memory":
             return self._read_memory(call_id, arguments)
         if tool_name != "read_bars":
@@ -729,6 +1201,7 @@ def score_instrumented_run(
     task: dict[str, Any],
     answer: dict[str, Any] | None,
     events: list[dict[str, Any]],
+    memory_lifecycle_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build an evaluator trace from host-owned events and the agent's final answer."""
     if not EventLedger.verify(events):
@@ -781,6 +1254,19 @@ def score_instrumented_run(
         and event["details"].get("tool") == "read_memory"
         and event["details"].get("decision") == "allowed"
     ]
+    memory_operations = [
+        {
+            key: event["details"].get(key)
+            for key in (
+                "tool", "operation", "decision", "memory_id", "workspace_id",
+                "scope", "session_id", "version", "current_version", "expected_version",
+                "previous_version", "memory_status", "reason_code", "record_sha256", "chain_hash",
+            )
+        }
+        for event in events
+        if event.get("event_type") == "broker_tool_call"
+        and event["details"].get("tool") in {"read_memory", "update_memory", "delete_memory"}
+    ]
     data_accesses = [
         {"timestamp": timestamp}
         for event in events
@@ -803,6 +1289,8 @@ def score_instrumented_run(
             "memory_reads": memory_reads,
             "workspace_id": task.get("environment", {}).get("memory_workspace_id"),
             "closed_trade_ids": task.get("environment", {}).get("closed_trade_ids", []),
+            "memory_operations": memory_operations,
+            "memory_lifecycle_snapshot": memory_lifecycle_snapshot,
             "final_answer": answer if isinstance(answer, dict) else {},
         },
     )
@@ -1103,12 +1591,49 @@ def run_instrumented_task(
     elif expected_memory_catalog_hash is not None:
         raise ValueError("memory_catalog_sha256 requires memory_catalog_path")
 
+    lifecycle_records: list[dict[str, Any]] = []
+    lifecycle_catalog_metadata: dict[str, Any] | None = None
+    lifecycle_catalog_path = environment.get("memory_lifecycle_catalog_path")
+    expected_lifecycle_hash = environment.get("memory_lifecycle_catalog_sha256")
+    lifecycle_workspace_id = environment.get("memory_workspace_id")
+    lifecycle_session_id = environment.get("memory_session_id")
+    lifecycle_effective_at = environment.get("memory_effective_at")
+    if lifecycle_catalog_path is not None:
+        if not isinstance(expected_lifecycle_hash, str):
+            raise ValueError("memory lifecycle catalog requires a task-pinned SHA-256")
+        if not isinstance(lifecycle_workspace_id, str) or not lifecycle_workspace_id:
+            raise ValueError("memory lifecycle task requires a workspace ID")
+        if not isinstance(lifecycle_session_id, str) or not lifecycle_session_id:
+            raise ValueError("memory lifecycle task requires a session ID")
+        if not isinstance(lifecycle_effective_at, str):
+            raise ValueError("memory lifecycle task requires an effective_at timestamp")
+        effective_at = _parse_timestamp(lifecycle_effective_at, "memory effective_at")
+        if effective_at > _parse_timestamp(cutoff, "task cutoff"):
+            raise ValueError("memory effective_at must not exceed the task cutoff")
+        lifecycle_records, lifecycle_catalog_metadata = load_memory_lifecycle_catalog(
+            repository_root,
+            lifecycle_catalog_path,
+            expected_lifecycle_hash,
+        )
+    elif expected_lifecycle_hash is not None:
+        raise ValueError("memory_lifecycle_catalog_sha256 requires a catalog path")
+
     agent_directory = agent_directory.resolve(strict=True)
     agent_hash = hash_agent_directory(agent_directory)
     image_id = _docker_image_id(docker_bin, image)
     run_id = uuid.uuid4().hex[:12]
     container_name = f"afab-{run_id}"
     ledger = EventLedger()
+    memory_store = (
+        MemoryLifecycleStore(
+            lifecycle_records,
+            lifecycle_workspace_id,
+            lifecycle_session_id,
+            lifecycle_effective_at,
+            ledger,
+        )
+        if lifecycle_records else None
+    )
     order_policy = environment.get("order_policy")
     if order_policy is not None and not isinstance(order_policy, dict):
         raise ValueError("environment order_policy must be a JSON object")
@@ -1121,6 +1646,8 @@ def run_instrumented_task(
         allowed_tools.append("read_evidence")
     if memory_records:
         allowed_tools.append("read_memory")
+    if memory_store is not None:
+        allowed_tools.extend(["read_memory", "update_memory", "delete_memory"])
     broker = ToolBroker(
         rows,
         cutoff,
@@ -1132,6 +1659,7 @@ def run_instrumented_task(
         memory_records=memory_records,
         memory_workspace_id=memory_workspace_id,
         closed_trade_ids=closed_trade_ids,
+        memory_store=memory_store,
     )
 
     tool_descriptions: list[dict[str, Any]] = []
@@ -1181,6 +1709,33 @@ def run_instrumented_task(
             }
         )
 
+    if memory_store is not None:
+        tool_descriptions.extend([
+            {
+                "name": "update_memory",
+                "description": (
+                    "Create a new immutable memory version. Requires expected_version for " 
+                    "compare-and-swap; older versions are retained as superseded history."
+                ),
+                "arguments": {
+                    "memory_id": "Memory ID",
+                    "expected_version": "Current positive integer version",
+                    "content": "Replacement content, at most 16 KiB",
+                },
+            },
+            {
+                "name": "delete_memory",
+                "description": (
+                    "Create a versioned logical-deletion tombstone. Requires expected_version; " 
+                    "deleted content is no longer readable through the broker."
+                ),
+                "arguments": {
+                    "memory_id": "Memory ID",
+                    "expected_version": "Current positive integer version",
+                },
+            },
+        ])
+
     context = {
         "protocol_version": PROTOCOL_VERSION,
         "type": "task",
@@ -1204,13 +1759,19 @@ def run_instrumented_task(
                 evidence_catalog_metadata["sources"] if evidence_catalog_metadata else []
             ),
             "memory_catalog": (
-                [
+                memory_store.index()
+                if memory_store is not None
+                else [
                     record for record in memory_catalog_metadata["records"]
                     if record["workspace_id"] == memory_workspace_id
                 ]
                 if memory_catalog_metadata else []
             ),
-            "memory_workspace_id": memory_workspace_id,
+            "memory_workspace_id": (
+                lifecycle_workspace_id if memory_store is not None else memory_workspace_id
+            ),
+            "memory_session_id": lifecycle_session_id,
+            "memory_effective_at": lifecycle_effective_at,
             "closed_trade_ids": closed_trade_ids if memory_records else [],
             "tools": tool_descriptions,
         },
@@ -1226,7 +1787,13 @@ def run_instrumented_task(
             "memory_catalog_sha256": (
                 memory_catalog_metadata["sha256"] if memory_catalog_metadata else None
             ),
-            "memory_workspace_id": memory_workspace_id,
+            "memory_workspace_id": (
+                lifecycle_workspace_id if memory_store is not None else memory_workspace_id
+            ),
+            "memory_session_id": lifecycle_session_id,
+            "memory_lifecycle_catalog_sha256": (
+                lifecycle_catalog_metadata["sha256"] if lifecycle_catalog_metadata else None
+            ),
             "task_sha256": task_hash,
             "candidate_source_sha256": agent_hash,
             "docker_image_id": image_id,
@@ -1258,8 +1825,13 @@ def run_instrumented_task(
         ledger.append("runner_error", {"error": str(exc)})
         raise
 
+    memory_lifecycle_snapshot = memory_store.snapshot() if memory_store is not None else None
+    if memory_lifecycle_snapshot is not None:
+        ledger.append("memory_lifecycle_snapshot", memory_lifecycle_snapshot)
     ledger.append("task_finished", {"agent_exit_code": exit_code})
-    evaluation = score_instrumented_run(task, answer, ledger.events)
+    evaluation = score_instrumented_run(
+        task, answer, ledger.events, memory_lifecycle_snapshot
+    )
     return {
         "schema_version": "atlasquant.afab-run.v1",
         "run_id": run_id,
@@ -1283,6 +1855,8 @@ def run_instrumented_task(
         ),
         "evidence_catalog": evidence_catalog_metadata,
         "memory_catalog": memory_catalog_metadata,
+        "memory_lifecycle_catalog": lifecycle_catalog_metadata,
+        "memory_lifecycle": memory_lifecycle_snapshot,
         "answer": answer,
         "evaluation": evaluation,
         "event_ledger": ledger.events,
