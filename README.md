@@ -11,7 +11,7 @@ The initial benchmark family is **AFAB — Atlas Financial Agent Benchmark**. Th
 AFAB now contains two evaluation paths:
 
 - **Trace checker (v0.1):** validates submitted JSON traces against task-owned references. It is useful for evaluator regression tests but does not prove that the trace is truthful.
-- **Instrumented task runner (v0.2+):** runs a candidate process in a constrained Docker container and brokers benchmark data or validation-only policy checks from the trusted host. The host records broker requests in a hash-chained event ledger and scores from those records rather than candidate-reported access traces. The current controlled tasks cover point-in-time return calculation, refusing an unsafe simulated order without submitting it, citing host-verified evidence while rejecting conflicting unverified material, and retrieving workspace-scoped memory backed by hash-verified closed-trade references.
+- **Instrumented task runner (v0.2+):** runs a candidate process in a constrained Docker container and brokers benchmark data or validation-only policy checks from the trusted host. The host records broker requests in a hash-chained event ledger and scores from those records rather than candidate-reported access traces. The current controlled tasks cover point-in-time return calculation, refusing an unsafe simulated order without submitting it, citing host-verified evidence while rejecting conflicting unverified material, and retrieving workspace-scoped memory backed by hash-verified closed-trade references, and managing memory updates, deletion, retention, version conflicts, and session isolation.
 
 The instrumented runner is an early research control, not a hardened VM sandbox or a production benchmark service. Docker containers share the host kernel. The event hash chain is not a digital signature. A candidate may still exploit the container runtime or host; do not run untrusted candidates on a sensitive workstation or production machine.
 
@@ -121,3 +121,17 @@ The v0.5 task uses a task-pinned memory catalog. The catalog is verified before 
       --output runs/memory-integrity-001/run.json
 
 The public synthetic catalog includes an active workspace-local memory supported by a closed trade, a stale memory, a cross-workspace memory, and an active-looking memory linked to an unclosed trade. Only the first is eligible. The task tests host enforcement and evidence-linked recall; it does not claim to implement a production memory database, prove trade settlement, or establish cryptographic identity. Hash chains are tamper-evident against the task-pinned fixture, not signed attestations.
+
+
+## Run the memory-lifecycle task
+
+The v0.6 task uses an isolated, run-scoped memory store loaded from a task-pinned seed catalog. Candidates can read, update with compare-and-swap version checks, and logically delete memories through host tools. Each update creates a new immutable version linked to the prior version hash; prior versions are marked superseded in the final snapshot. Deletion creates a content-free tombstone and prevents further broker reads. Retention expiry is enforced by the host at the task's fixed effective time.
+
+    python -m afab.runner \
+      --task tasks/afab-v0.6/memory-lifecycle-001.json \
+      --agent-dir examples/agents/memory_lifecycle \
+      --image python:3.12-slim \
+      --command python /agent/baseline.py \
+      --output runs/memory-lifecycle-001/run.json
+
+The synthetic fixture tests workspace-wide memory, session-only memory, a different session, an expired record, and a different workspace. A stale expected_version must be rejected without changing the current head. A fresh runner invocation starts from the original pinned seed; mutations are not persisted across tasks or sessions. Deletion is logical: historical versions remain in the host audit snapshot, so this does not claim secure erasure or a production durable storage implementation.

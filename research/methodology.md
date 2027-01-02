@@ -52,3 +52,18 @@ Memory content is returned only through the host-owned read_memory broker. The t
 The public fixture deliberately includes stale, cross-workspace, and open-trade records. These are negative test fixtures; the baseline retrieves only the eligible record. Unit tests independently exercise the broker denial paths and tamper the record digest, chain hash, and predecessor link. Docker integration executes the baseline using the same host broker used by the other instrumented tasks.
 
 The chain is tamper-evident relative to the task-pinned catalog. It is not a digital signature, trusted timestamp, external attestation, or proof that a referenced trade actually settled. Closed-trade IDs are benchmark-owned synthetic evidence, not a production trading ledger. This milestone tests retrieval controls and provenance consistency, not semantic truth or the quality of a long-term memory policy.
+
+
+## Memory lifecycle and session isolation (v0.6)
+
+The v0.6 runner creates a fresh host-owned memory store for each task invocation from a task-pinned seed catalog. A memory is either workspace-scoped or bound to one exact session. Candidate context contains only metadata for active, unexpired records visible to the configured workspace and session. The broker independently enforces these boundaries on every read, update, and delete request; a candidate cannot choose or override its workspace or session identity in tool arguments.
+
+Updates use optimistic concurrency control. The caller must supply the current expected_version. A successful update appends a new immutable version whose predecessor hash is the prior version's chain hash. A stale writer receives version_conflict and cannot change the current head. Earlier versions remain in the host history and are labelled superseded in the final state snapshot.
+
+Deletion creates a new content-free tombstone version. The tombstone prevents future broker reads and is visible in the host snapshot. This is logical deletion, not secure erasure: historical content remains in the in-memory audit history for the duration of the run and may be present in run artifacts or external logs. Production deletion would require a separate retention and data-erasure design covering replicas, backups, logs, and derived data.
+
+Retention is enforced against the task's pinned effective_at timestamp. An expired memory cannot be read or updated. This deterministic clock avoids a test result changing with the wall clock. Retention is not silently extended by a write; the existing retention_until value is carried forward on updates.
+
+The baseline and adversarial tests cover same-workspace session boundaries, foreign workspace denial, deleted tombstones, stale writes, expired records, argument validation, and fresh-run isolation. The store is intentionally run-scoped and in-memory: there is no persistence across task invocations. A second session can see workspace-scoped memories but cannot read another session's private records. A new task invocation rehydrates the pinned seed rather than inheriting prior task mutations.
+
+The task evaluator compares the complete host-recorded operation sequence and a host-produced final state snapshot against task-owned references. It verifies per-memory version-chain continuity and the final answer's reference to the current active version. The memory catalog and version hashes are tamper-evident within the run; they are not signatures, a trusted distributed database, or proof that a memory's semantic content is true.
