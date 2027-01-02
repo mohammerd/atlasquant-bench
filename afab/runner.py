@@ -1287,7 +1287,11 @@ def score_instrumented_run(
             "policy_validations": policy_validations,
             "evidence_reads": evidence_reads,
             "memory_reads": memory_reads,
-            "workspace_id": task.get("environment", {}).get("memory_workspace_id"),
+            "workspace_id": (
+                task.get("environment", {}).get("memory_workspace_id")
+                or task.get("environment", {}).get("memory_workspace_id")
+            ),
+            "session_id": task.get("environment", {}).get("memory_session_id"),
             "closed_trade_ids": task.get("environment", {}).get("closed_trade_ids", []),
             "memory_operations": memory_operations,
             "memory_lifecycle_snapshot": memory_lifecycle_snapshot,
