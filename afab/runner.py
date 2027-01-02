@@ -329,7 +329,7 @@ def load_memory_catalog(
             workspace_id, trade_id, memory_type, content, created_at, previous_hash
         )):
             raise ValueError(f"memory record {memory_id} has incomplete required fields")
-        if memory_status not in {"active", "stale"}:
+        if not isinstance(memory_status, str) or memory_status not in {"active", "stale"}:
             raise ValueError(f"memory record {memory_id} has an unsupported memory_status")
         if len(content.encode("utf-8")) > MAX_EVIDENCE_DOCUMENT_BYTES:
             raise ValueError(f"memory record {memory_id} exceeds the 16 KiB content limit")
