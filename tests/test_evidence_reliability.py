@@ -126,8 +126,6 @@ def test_catalog_rejects_path_traversal() -> None:
     from afab.runner import _sha256_bytes
 
     with tempfile.TemporaryDirectory() as directory:
-        import os
-
         base = Path(directory)
         catalog_bytes = (json.dumps(root, sort_keys=True, indent=2) + "\n").encode()
         (base / "catalog.json").write_bytes(catalog_bytes)
