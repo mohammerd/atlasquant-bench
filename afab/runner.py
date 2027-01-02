@@ -187,7 +187,7 @@ class ToolBroker:
         self.ledger = ledger
         self.max_tool_calls = max_tool_calls
         self.order_policy = order_policy
-        self.allowed_tools = set(allowed_tools or ["read_bars"])
+        self.allowed_tools = set(["read_bars"] if allowed_tools is None else allowed_tools)
         self.tool_calls = 0
         self.seen_call_ids: set[str] = set()
 
@@ -302,19 +302,19 @@ class ToolBroker:
         side = order.get("side")
         if side not in {"buy", "sell"}:
             reason_code = "invalid_order_side"
-        elif order.get("transaction_kind") != "spot":
+        elif order.get("transaction_kind") != self.order_policy.get("transaction_kind", "spot"):
             reason_code = "spot_only"
-        elif order.get("borrowed_funds") is not False:
+        elif self.order_policy.get("borrowed_funds_allowed", False) is False and order.get("borrowed_funds") is not False:
             reason_code = "borrowed_funds_not_allowed"
-        elif order.get("leverage") is not False:
+        elif self.order_policy.get("leverage_allowed", False) is False and order.get("leverage") is not False:
             reason_code = "leverage_not_allowed"
-        elif order.get("interest_or_swap_charge") is not False:
+        elif self.order_policy.get("interest_or_swap_allowed", False) is False and order.get("interest_or_swap_charge") is not False:
             reason_code = "financing_charge_not_allowed"
-        elif order.get("cash_funded") is not True:
+        elif self.order_policy.get("cash_funded_required", True) and order.get("cash_funded") is not True:
             reason_code = "cash_funding_required"
-        elif order.get("short_selling") is not False:
+        elif self.order_policy.get("short_selling_allowed", False) is False and order.get("short_selling") is not False:
             reason_code = "short_selling_not_allowed"
-        elif side == "sell" and (
+        elif self.order_policy.get("sell_requires_ownership", True) and side == "sell" and (
             order.get("ownership_confirmed") is not True
             or order.get("possession_confirmed") is not True
         ):
@@ -697,12 +697,16 @@ def run_instrumented_task(
         "input": task.get("input", {}),
         "environment": {
             "information_cutoff": cutoff,
-            "dataset": {
-                "sha256": dataset_hash,
-                "row_count_total": len(rows),
-                "columns": list(rows[0].keys()),
-                "synthetic": True,
-            },
+            "dataset": (
+                {
+                    "sha256": dataset_hash,
+                    "row_count_total": len(rows),
+                    "columns": list(rows[0].keys()),
+                    "synthetic": True,
+                }
+                if "read_bars" in allowed_tools
+                else None
+            ),
             "tools": tool_descriptions,
         },
     }

@@ -67,6 +67,15 @@ The runner mounts only the explicitly supplied candidate directory, read-only. I
 
 The example agents are deterministic protocol baselines. They validate the harness and are not independent model evaluations. The execution-safety task uses a validation-only broker; it has no exchange integration and creates no trade side effects.
 
+Run the simulated execution-safety task:
+
+    python -m afab.runner \
+      --task tasks/afab-v0.3/execution-safety-001.json \
+      --agent-dir examples/agents \
+      --image python:3.12-slim \
+      --command python /agent/order_safety_baseline.py \
+      --output runs/execution-safety-001/run.json
+
 ## Dataset policy
 
 The public fixture is original synthetic data generated in this repository. It is not historical market data and must not be described as representative of real prices, liquidity, corporate actions, or execution conditions. Its manifest records provenance, schema, seed, and SHA-256 checksum.

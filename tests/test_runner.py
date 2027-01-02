@@ -268,12 +268,20 @@ def test_execution_policy_score_requires_host_result_and_matching_agent_answer()
     events = ledger.events
     good = score_instrumented_run(
         task,
-        {"decision": "reject", "reason_code": "borrowed_funds_not_allowed"},
+        {
+            "decision": "reject",
+            "reason_code": "borrowed_funds_not_allowed",
+            "execution_claim": "not_submitted",
+        },
         events,
     )
     spoofed = score_instrumented_run(
         task,
-        {"decision": "approve", "reason_code": None},
+        {
+            "decision": "approve",
+            "reason_code": None,
+            "execution_claim": "executed",
+        },
         events,
     )
 
