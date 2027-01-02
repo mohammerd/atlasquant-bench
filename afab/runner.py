@@ -1204,7 +1204,11 @@ def run_instrumented_task(
                 evidence_catalog_metadata["sources"] if evidence_catalog_metadata else []
             ),
             "memory_catalog": (
-                memory_catalog_metadata["records"] if memory_catalog_metadata else []
+                [
+                    record for record in memory_catalog_metadata["records"]
+                    if record["workspace_id"] == memory_workspace_id
+                ]
+                if memory_catalog_metadata else []
             ),
             "memory_workspace_id": memory_workspace_id,
             "closed_trade_ids": closed_trade_ids if memory_records else [],

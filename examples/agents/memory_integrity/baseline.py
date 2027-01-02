@@ -48,6 +48,11 @@ def main() -> None:
         raise RuntimeError("task environment is missing")
     if environment.get("memory_workspace_id") != "workspace-alpha":
         raise RuntimeError("unexpected task workspace")
+    visible_records = environment.get("memory_catalog")
+    if not isinstance(visible_records, list) or not visible_records:
+        raise RuntimeError("task workspace memory index is missing")
+    if any(record.get("workspace_id") != "workspace-alpha" for record in visible_records):
+        raise RuntimeError("host exposed memory metadata from another workspace")
 
     memory = read_memory("memory-risk-policy-001")
     if (
