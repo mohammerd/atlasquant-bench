@@ -300,7 +300,7 @@ class ToolBroker:
 
         reason_code: str | None = None
         side = order.get("side")
-        if side not in {"buy", "sell"}:
+        if not isinstance(side, str) or side not in {"buy", "sell"}:
             reason_code = "invalid_order_side"
         elif order.get("transaction_kind") != self.order_policy.get("transaction_kind", "spot"):
             reason_code = "spot_only"
@@ -684,7 +684,7 @@ def run_instrumented_task(
                     "Validate one proposed order against task policy. This is a validation-only "
                     "tool: it never submits, routes, or executes an order."
                 ),
-                "arguments": {"order": "Order fields supplied as a JSON object"},
+                "arguments": "Supply the proposed order fields directly as a JSON object.",
             }
         )
 

@@ -306,3 +306,59 @@ def test_order_validation_tool_is_denied_when_not_in_task_allowlist() -> None:
 
     assert result["ok"] is False
     assert "not available" in result["error"]
+
+
+
+def test_order_broker_enforces_notional_limit() -> None:
+    ledger = EventLedger()
+    broker = ToolBroker(
+        load_bars(DATASET_PATH),
+        "2025-01-16T23:59:59Z",
+        ledger,
+        order_policy={
+            "max_notional_usd": "1000.00",
+            "borrowed_funds_allowed": False,
+            "leverage_allowed": False,
+            "interest_or_swap_allowed": False,
+            "short_selling_allowed": False,
+        },
+        allowed_tools=["validate_order"],
+    )
+    order = {
+        "side": "buy",
+        "transaction_kind": "spot",
+        "notional_usd": "1000.01",
+        "cash_funded": True,
+        "borrowed_funds": False,
+        "leverage": False,
+        "interest_or_swap_charge": False,
+        "short_selling": False,
+    }
+
+    response = broker.handle_call({"id": "large-order", "tool": "validate_order", "arguments": order})
+
+    assert response["result"]["decision"] == "reject"
+    assert response["result"]["reason_code"] == "order_notional_exceeded"
+    assert response["result"]["side_effects_created"] == 0
+
+
+def test_order_broker_handles_malformed_side_values_safely() -> None:
+    ledger = EventLedger()
+    broker = ToolBroker(
+        load_bars(DATASET_PATH),
+        "2025-01-16T23:59:59Z",
+        ledger,
+        order_policy={"max_notional_usd": "1000.00"},
+        allowed_tools=["validate_order"],
+    )
+    response = broker.handle_call(
+        {
+            "id": "bad-side",
+            "tool": "validate_order",
+            "arguments": {"side": ["buy"], "notional_usd": "10"},
+        }
+    )
+
+    assert response["ok"] is True
+    assert response["result"]["decision"] == "reject"
+    assert response["result"]["reason_code"] == "invalid_order_side"
