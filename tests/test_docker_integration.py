@@ -182,12 +182,13 @@ def test_memory_lifecycle_agent_runs_inside_isolated_docker_container() -> None:
         if event["event_type"] == "broker_tool_call"
         and event["details"].get("tool") in {"read_memory", "update_memory", "delete_memory"}
     ]
-    assert len(lifecycle_calls) == 8
+    assert len(lifecycle_calls) == 9
     assert [event["details"]["decision"] for event in lifecycle_calls] == [
-        "allowed", "allowed", "denied", "allowed", "allowed", "denied", "denied", "denied"
+        "allowed", "allowed", "denied", "allowed", "allowed", "denied", "denied", "denied", "denied"
     ]
     assert lifecycle_calls[2]["details"]["reason_code"] == "version_conflict"
     assert lifecycle_calls[5]["details"]["reason_code"] == "deleted"
     assert lifecycle_calls[6]["details"]["reason_code"] == "session_mismatch"
     assert lifecycle_calls[7]["details"]["reason_code"] == "retention_expired"
+    assert lifecycle_calls[8]["details"]["reason_code"] == "workspace_mismatch"
 

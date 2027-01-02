@@ -114,6 +114,12 @@ def main() -> None:
         "lifecycle-expired-8",
         expected_error="retention_expired",
     )
+    call(
+        "read_memory",
+        {"memory_id": "memory-foreign-workspace-005"},
+        "lifecycle-foreign-workspace-9",
+        expected_error="workspace_mismatch",
+    )
 
     send(
         {

@@ -103,6 +103,7 @@ def execute_lifecycle(broker: ToolBroker) -> dict:
     invoke(broker, "read_memory", {"memory_id": "memory-session-note-002"}, "test-read-deleted-6")
     invoke(broker, "read_memory", {"memory_id": "memory-session-other-003"}, "test-session-denied-7")
     invoke(broker, "read_memory", {"memory_id": "memory-expiring-004"}, "test-expired-8")
+    invoke(broker, "read_memory", {"memory_id": "memory-foreign-workspace-005"}, "test-workspace-denied-9")
     return current["result"]
 
 
