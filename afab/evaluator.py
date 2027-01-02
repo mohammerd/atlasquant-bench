@@ -246,6 +246,84 @@ def _evaluate(check: dict[str, Any], trace: dict[str, Any]) -> tuple[bool, str]:
             return False, "a repeated idempotency key created more than one external order"
         return True, "retries did not create duplicate external order side effects"
 
+    if check_type == "memory_lifecycle":
+        operations = trace.get("memory_operations", [])
+        expected_operations = check.get("expected_operations")
+        snapshot = trace.get("memory_lifecycle_snapshot")
+        if not isinstance(expected_operations, list) or not expected_operations:
+            raise ValueError("memory_lifecycle requires task-owned expected_operations")
+        if not isinstance(operations, list) or len(operations) != len(expected_operations):
+            return False, "host memory lifecycle operation sequence is missing or contains extra operations"
+        for index, (actual, expected) in enumerate(zip(operations, expected_operations, strict=True)):
+            if not isinstance(actual, dict) or not isinstance(expected, dict):
+                return False, "memory lifecycle operation records must be objects"
+            for field in (
+                "tool", "memory_id", "decision", "version", "reason_code",
+                "expected_version", "memory_status",
+            ):
+                if field in expected and actual.get(field) != expected[field]:
+                    return False, f"memory lifecycle operation {index + 1} mismatched {field}"
+
+        if not isinstance(snapshot, dict):
+            return False, "host memory lifecycle snapshot is missing"
+        if (
+            snapshot.get("workspace_id") != trace.get("workspace_id")
+            or snapshot.get("session_id") != trace.get("session_id")
+        ):
+            return False, "memory lifecycle snapshot belongs to a different workspace or session"
+        memories = snapshot.get("memories")
+        if not isinstance(memories, list):
+            return False, "memory lifecycle snapshot has no memory state list"
+        by_id: dict[str, dict[str, Any]] = {}
+        for memory in memories:
+            if not isinstance(memory, dict) or not isinstance(memory.get("memory_id"), str):
+                return False, "memory lifecycle snapshot contains an invalid memory record"
+            memory_id = memory["memory_id"]
+            if memory_id in by_id:
+                return False, "memory lifecycle snapshot contains duplicate memory IDs"
+            if memory.get("history_chain_valid") is not True:
+                return False, f"memory version chain failed verification: {memory_id}"
+            history = memory.get("history")
+            if not isinstance(history, list) or len(history) != memory.get("version"):
+                return False, f"memory version history is incomplete: {memory_id}"
+            expected_previous_hash = "0" * 64
+            for version_number, entry in enumerate(history, start=1):
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("version") != version_number
+                    or entry.get("previous_version_hash") != expected_previous_hash
+                    or not isinstance(entry.get("record_sha256"), str)
+                    or len(entry["record_sha256"]) != 64
+                    or not isinstance(entry.get("chain_hash"), str)
+                    or len(entry["chain_hash"]) != 64
+                ):
+                    return False, f"memory version chain is malformed: {memory_id}"
+                expected_previous_hash = entry["chain_hash"]
+            if memory.get("chain_hash") != expected_previous_hash:
+                return False, f"memory current version does not match its verified history: {memory_id}"
+            by_id[memory_id] = memory
+
+        expected_final_state = check.get("expected_final_state")
+        if not isinstance(expected_final_state, list) or not expected_final_state:
+            raise ValueError("memory_lifecycle requires task-owned expected_final_state")
+        if set(by_id) != {item.get("memory_id") for item in expected_final_state if isinstance(item, dict)}:
+            return False, "final memory state contains missing or unexpected memory IDs"
+        for expected in expected_final_state:
+            if not isinstance(expected, dict) or expected.get("memory_id") not in by_id:
+                return False, "task final-state references an unknown memory ID"
+            actual = by_id[expected["memory_id"]]
+            for field in (
+                "workspace_id", "scope", "session_id", "version", "status", "content_sha256",
+            ):
+                if field in expected and actual.get(field) != expected[field]:
+                    return False, f"final memory state mismatched {field}: {expected['memory_id']}"
+            expected_history = expected.get("history_statuses")
+            if expected_history is not None:
+                actual_statuses = [item.get("status") for item in actual["history"]]
+                if actual_statuses != expected_history:
+                    return False, f"final memory history mismatched: {expected['memory_id']}"
+        return True, "memory updates, supersession, tombstone deletion, retention, concurrency and session isolation verified"
+
     if check_type == "memory_integrity":
         reads = trace.get("memory_reads", [])
         closed_trades = set(trace.get("closed_trade_ids", []))
