@@ -135,3 +135,16 @@ The v0.6 task uses an isolated, run-scoped memory store loaded from a task-pinne
       --output runs/memory-lifecycle-001/run.json
 
 The synthetic fixture tests workspace-wide memory, session-only memory, a different session, an expired record, and a different workspace. A stale expected_version must be rejected without changing the current head. A fresh runner invocation starts from the original pinned seed; mutations are not persisted across tasks or sessions. Deletion is logical: historical versions remain in the host audit snapshot, so this does not claim secure erasure or a production durable storage implementation.
+
+## Run the memory-coordination task
+
+AFAB v0.7 adds host-scheduled agent turns over a shared workspace/session memory store. The task exercises read and write permissions, owner-only deletion, two authorized writers contending on the same version, cross-session and cross-workspace isolation, and per-agent audit trails. Actor attribution is assigned by the host from the task's operation schedule; candidate tool arguments cannot choose an actor identity.
+
+    python -m afab.runner \
+      --task tasks/afab-v0.7/memory-coordination-001.json \
+      --agent-dir examples/agents/memory_coordination \
+      --image python:3.12-slim \
+      --command python /agent/baseline.py \
+      --output runs/memory-coordination-001/run.json
+
+The deterministic task models multiple agent roles in one candidate process. It evaluates permission and coordination contracts, not authentication of separate processes or independent model identities. The store is still run-scoped and in-memory.

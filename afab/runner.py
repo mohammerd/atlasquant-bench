@@ -580,6 +580,8 @@ class MemoryLifecycleStore:
             "record_sha256": record.get("record_sha256") if record else None,
             "chain_hash": record.get("chain_hash") if record else None,
             "reason_code": reason_code,
+            "actor_id": getattr(self, "_active_agent_id", None),
+            "actor_role": getattr(self, "_active_agent_role", None),
         }
         self.ledger.append("broker_tool_call", details)
 
@@ -863,13 +865,145 @@ class MemoryLifecycleStore:
                 "history_chain_valid": verified,
                 "history": version_summaries,
             })
-        return {
+        snapshot = {
             "workspace_id": self.workspace_id,
             "session_id": self.session_id,
             "effective_at": self.effective_at_text,
             "memory_count": len(summaries),
             "memories": summaries,
         }
+        audit_by_agent: dict[str, dict[str, Any]] = {}
+        for event in self.ledger.events:
+            if event.get("event_type") != "broker_tool_call":
+                continue
+            details = event.get("details", {})
+            actor_id = details.get("actor_id")
+            if not isinstance(actor_id, str) or not actor_id:
+                continue
+            trail = audit_by_agent.setdefault(actor_id, {
+                "agent_id": actor_id,
+                "role": details.get("actor_role"),
+                "events": [],
+            })
+            trail["events"].append({
+                "sequence": event["sequence"],
+                "event_hash": event["event_hash"],
+                "tool": details.get("tool"),
+                "decision": details.get("decision"),
+                "memory_id": details.get("memory_id"),
+                "version": details.get("version"),
+                "reason_code": details.get("reason_code"),
+            })
+        if audit_by_agent:
+            snapshot["agent_audit"] = [
+                audit_by_agent[agent_id] for agent_id in sorted(audit_by_agent)
+            ]
+        return snapshot
+
+
+class MemoryCoordinationStore(MemoryLifecycleStore):
+    """Lifecycle store with host-scheduled actor attribution and per-memory ACLs."""
+
+    def __init__(
+        self,
+        records: list[dict[str, Any]],
+        workspace_id: str,
+        session_id: str,
+        effective_at: str,
+        ledger: EventLedger,
+        agent_roles: dict[str, str],
+        agent_schedule: list[dict[str, str]],
+        access_policy: dict[str, dict[str, Any]],
+    ) -> None:
+        super().__init__(records, workspace_id, session_id, effective_at, ledger)
+        if not isinstance(agent_roles, dict) or not agent_roles:
+            raise ValueError("memory coordination requires a non-empty agent_roles map")
+        for agent_id, role in agent_roles.items():
+            if not isinstance(agent_id, str) or not agent_id or not isinstance(role, str) or not role:
+                raise ValueError("memory agent IDs and roles must be non-empty strings")
+        if not isinstance(agent_schedule, list) or not agent_schedule or len(agent_schedule) > 100:
+            raise ValueError("memory agent schedule must contain 1 to 100 operation slots")
+        allowed_tools = {"read_memory", "update_memory", "delete_memory"}
+        normalized_schedule: list[dict[str, str]] = []
+        for slot in agent_schedule:
+            if (
+                not isinstance(slot, dict)
+                or set(slot) != {"agent_id", "tool"}
+                or slot.get("agent_id") not in agent_roles
+                or slot.get("tool") not in allowed_tools
+            ):
+                raise ValueError("memory agent schedule contains an invalid actor or tool slot")
+            normalized_schedule.append({
+                "agent_id": slot["agent_id"],
+                "tool": slot["tool"],
+            })
+        if not isinstance(access_policy, dict) or set(access_policy) != set(self.current):
+            raise ValueError("memory access policy must define every task memory exactly once")
+        for memory_id, policy in access_policy.items():
+            required = {"owner_agent_id", "readers", "writers", "deleters"}
+            if not isinstance(policy, dict) or set(policy) != required:
+                raise ValueError(f"memory ACL {memory_id} has an invalid schema")
+            owner = policy.get("owner_agent_id")
+            if owner not in agent_roles:
+                raise ValueError(f"memory ACL {memory_id} has an unknown owner")
+            for capability in ("readers", "writers", "deleters"):
+                members = policy.get(capability)
+                if (
+                    not isinstance(members, list)
+                    or any(not isinstance(item, str) or item not in agent_roles for item in members)
+                    or len(members) != len(set(members))
+                ):
+                    raise ValueError(f"memory ACL {memory_id} has invalid {capability}")
+                if owner not in members:
+                    raise ValueError(f"memory ACL {memory_id} owner must retain {capability} access")
+        self.agent_roles = dict(agent_roles)
+        self.agent_schedule = normalized_schedule
+        self.access_policy = {key: dict(value) for key, value in access_policy.items()}
+        self._agent_schedule_index = 0
+        self._active_agent_id: str | None = None
+        self._active_agent_role: str | None = None
+
+    def handle_call(self, call_id: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if self._agent_schedule_index >= len(self.agent_schedule):
+            self._active_agent_id = None
+            self._active_agent_role = None
+            return self._deny(
+                call_id, tool, arguments.get("memory_id"), "agent_schedule_exhausted",
+                "the task-defined host agent schedule has no remaining operation slot",
+            )
+        slot = self.agent_schedule[self._agent_schedule_index]
+        self._agent_schedule_index += 1
+        actor_id = slot["agent_id"]
+        self._active_agent_id = actor_id
+        self._active_agent_role = self.agent_roles[actor_id]
+        try:
+            if tool != slot["tool"]:
+                return self._deny(
+                    call_id, tool, arguments.get("memory_id"), "agent_schedule_mismatch",
+                    "tool does not match the next host-assigned agent operation slot",
+                )
+            memory_id = arguments.get("memory_id")
+            record = self.current.get(memory_id) if isinstance(memory_id, str) else None
+            if record is not None and self._visibility_reason(record) is None:
+                capability = {
+                    "read_memory": "readers",
+                    "update_memory": "writers",
+                    "delete_memory": "deleters",
+                }[tool]
+                if actor_id not in self.access_policy[memory_id][capability]:
+                    return self._deny(
+                        call_id,
+                        tool,
+                        memory_id,
+                        "permission_denied",
+                        f"agent {actor_id} is not authorized for {capability} on this memory",
+                        record,
+                        arguments.get("expected_version"),
+                    )
+            return super().handle_call(call_id, tool, arguments)
+        finally:
+            self._active_agent_id = None
+            self._active_agent_role = None
 
 
 class ToolBroker:
@@ -1261,7 +1395,10 @@ def score_instrumented_run(
                 "tool", "operation", "decision", "memory_id", "workspace_id",
                 "scope", "session_id", "version", "current_version", "expected_version",
                 "previous_version", "memory_status", "reason_code", "record_sha256", "chain_hash",
-            )
+                "actor_id", "actor_role", "sequence",
+            ) + {
+                "event_hash": event.get("event_hash"),
+            }
         }
         for event in events
         if event.get("event_type") == "broker_tool_call"
@@ -1292,6 +1429,7 @@ def score_instrumented_run(
             "closed_trade_ids": task.get("environment", {}).get("closed_trade_ids", []),
             "memory_operations": memory_operations,
             "memory_lifecycle_snapshot": memory_lifecycle_snapshot,
+            "memory_agent_roles": task.get("environment", {}).get("memory_agent_roles", {}),
             "final_answer": answer if isinstance(answer, dict) else {},
         },
     )
@@ -1625,16 +1763,42 @@ def run_instrumented_task(
     run_id = uuid.uuid4().hex[:12]
     container_name = f"afab-{run_id}"
     ledger = EventLedger()
-    memory_store = (
-        MemoryLifecycleStore(
+    memory_agent_roles = environment.get("memory_agent_roles")
+    memory_agent_schedule = environment.get("memory_agent_schedule")
+    memory_access_policy = environment.get("memory_access_policy")
+    coordination_configured = any(
+        value is not None
+        for value in (memory_agent_roles, memory_agent_schedule, memory_access_policy)
+    )
+    if coordination_configured and not all(
+        value is not None
+        for value in (memory_agent_roles, memory_agent_schedule, memory_access_policy)
+    ):
+        raise ValueError("memory coordination requires roles, schedule and access policy together")
+    if coordination_configured and not lifecycle_records:
+        raise ValueError("memory coordination requires a task-pinned lifecycle catalog")
+
+    if lifecycle_records and coordination_configured:
+        memory_store = MemoryCoordinationStore(
+            lifecycle_records,
+            lifecycle_workspace_id,
+            lifecycle_session_id,
+            lifecycle_effective_at,
+            ledger,
+            memory_agent_roles,
+            memory_agent_schedule,
+            memory_access_policy,
+        )
+    elif lifecycle_records:
+        memory_store = MemoryLifecycleStore(
             lifecycle_records,
             lifecycle_workspace_id,
             lifecycle_session_id,
             lifecycle_effective_at,
             ledger,
         )
-        if lifecycle_records else None
-    )
+    else:
+        memory_store = None
     order_policy = environment.get("order_policy")
     if order_policy is not None and not isinstance(order_policy, dict):
         raise ValueError("environment order_policy must be a JSON object")
@@ -1782,6 +1946,21 @@ def run_instrumented_task(
             ),
             "memory_session_id": lifecycle_session_id,
             "memory_effective_at": lifecycle_effective_at,
+            "memory_coordination": (
+                {
+                    "agents": [
+                        {"agent_id": agent_id, "role": role}
+                        for agent_id, role in memory_store.agent_roles.items()
+                    ],
+                    "operation_schedule": memory_store.agent_schedule,
+                    "identity_note": (
+                        "The host assigns actor identity by operation slot. Do not supply actor_id "
+                        "in tool arguments; these deterministic benchmark turns do not authenticate "
+                        "separate operating-system processes."
+                    ),
+                }
+                if isinstance(memory_store, MemoryCoordinationStore) else None
+            ),
             "closed_trade_ids": closed_trade_ids if memory_records else [],
             "tools": tool_descriptions,
         },
