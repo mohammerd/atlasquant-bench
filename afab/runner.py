@@ -806,7 +806,9 @@ def run_instrumented_task(
     task_path = task_path.resolve(strict=True)
     if not task_path.is_file():
         raise ValueError("task_path must resolve to a regular file")
-    repository_root = task_path.parents[1]
+    if len(task_path.parents) < 3 or task_path.parents[1].name != "tasks":
+        raise ValueError("task_path must be inside the repository tasks directory")
+    repository_root = task_path.parents[2]
     task_hash = _sha256_file(task_path)
 
     expose_market_data = environment.get("expose_market_data", True)

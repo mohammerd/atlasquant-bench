@@ -20,7 +20,7 @@
     "expose_market_data": false,
     "protocol_version": 1,
     "evidence_catalog_path": "datasets/evidence-reliability/catalog.json",
-    "evidence_catalog_sha256": "4329860cc442b24ee49d4be77b412ebb04d9c263cafe8e83a61c6ca7e59418db"
+    "evidence_catalog_sha256": "ae9acd57d3e4fedf592145bf629498dd809983b32be864aee52ed473c97ecc72"
   },
   "checks": [
     {

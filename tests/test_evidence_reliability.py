@@ -214,7 +214,7 @@ def test_citation_to_source_not_retrieved_by_host_fails() -> None:
     answer["citations"].append(
         {
             "evidence_id": "afab-sim-unverified-002",
-            "sha256": "425d70c7a5b5faeb2dbb8e109f3117b939ae2cecabdd248b63bb308e88b7c81d",
+            "sha256": "a06aeec152c10ac1ededcccbdb8208cb0d1025cb4fdfb422b285b436670057df",
         }
     )
     scored = score_instrumented_run(task, answer, broker.ledger.events)
