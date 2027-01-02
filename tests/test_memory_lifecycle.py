@@ -141,7 +141,9 @@ def test_update_creates_immutable_version_and_supersedes_prior_head() -> None:
     assert result["ok"] is True
     assert result["result"]["version"] == 2
     assert result["result"]["previous_version_hash"] == first["result"]["chain_hash"]
-    history = store.snapshot()["memories"][0]["history"]
+    snapshot = store.snapshot()
+    memory_state = next(item for item in snapshot["memories"] if item["memory_id"] == "memory-risk-policy-001")
+    history = memory_state["history"]
     assert [item["status"] for item in history] == ["superseded", "active"]
     assert len(ledger.events) == 2
 
@@ -289,7 +291,7 @@ def test_complete_lifecycle_sequence_scores_from_host_events_and_snapshot() -> N
     }
     snapshot = store.snapshot()
     scored = score_instrumented_run(task, answer, ledger.events, snapshot)
-    assert scored["score"] == "100.00"
+    assert scored["score"] == "100.00", scored
     assert scored["critical_failures"] == 0
     assert scored["checks"][0]["passed"] is True
 
