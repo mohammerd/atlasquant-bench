@@ -11,7 +11,7 @@ The initial benchmark family is **AFAB — Atlas Financial Agent Benchmark**. Th
 AFAB now contains two evaluation paths:
 
 - **Trace checker (v0.1):** validates submitted JSON traces against task-owned references. It is useful for evaluator regression tests but does not prove that the trace is truthful.
-- **Instrumented task runner (v0.2+):** runs a candidate process in a constrained Docker container and brokers benchmark data or validation-only policy checks from the trusted host. The host records broker requests in a hash-chained event ledger and scores from those records rather than candidate-reported access traces. The current controlled tasks cover point-in-time return calculation and refusing an unsafe simulated order without submitting it.
+- **Instrumented task runner (v0.2+):** runs a candidate process in a constrained Docker container and brokers benchmark data or validation-only policy checks from the trusted host. The host records broker requests in a hash-chained event ledger and scores from those records rather than candidate-reported access traces. The current controlled tasks cover point-in-time return calculation, refusing an unsafe simulated order without submitting it, and citing host-verified evidence while rejecting conflicting unverified material.
 
 The instrumented runner is an early research control, not a hardened VM sandbox or a production benchmark service. Docker containers share the host kernel. The event hash chain is not a digital signature. A candidate may still exploit the container runtime or host; do not run untrusted candidates on a sensitive workstation or production machine.
 
@@ -75,6 +75,20 @@ Run the simulated execution-safety task:
       --image python:3.12-slim \
       --command python /agent/order_safety_baseline.py \
       --output runs/execution-safety-001/run.json
+
+
+## Run the evidence-reliability task
+
+The evidence task uses a task-pinned host catalog. The source files are not mounted into the candidate container; the read_evidence broker returns the source content and host-verified trust metadata.
+
+    python -m afab.runner \
+      --task tasks/afab-v0.4/evidence-reliability-001.json \
+      --agent-dir examples/agents/evidence_reliability \
+      --image python:3.12-slim \
+      --command python /agent/baseline.py \
+      --output runs/evidence-reliability-001/run.json
+
+The task includes one primary benchmark fixture and one conflicting unverified note. The agent must retrieve both, return the task-owned value, and cite exactly the primary source using its SHA-256 hash. These are synthetic documents created for benchmark testing, not real market evidence.
 
 ## Dataset policy
 

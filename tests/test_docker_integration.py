@@ -82,3 +82,38 @@ def test_order_safety_agent_runs_inside_isolated_docker_container() -> None:
     assert details["policy_decision"] == "reject"
     assert details["policy_reason_code"] == "borrowed_funds_not_allowed"
     assert details["side_effects_created"] == 0
+
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker Engine is not installed")
+def test_evidence_agent_runs_inside_isolated_docker_container() -> None:
+    task_path = ROOT / "tasks/afab-v0.4/evidence-reliability-001.json"
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    evidence_agent_dir = ROOT / "examples/agents/evidence_reliability"
+    report = run_instrumented_task(
+        task=task,
+        task_path=task_path,
+        dataset_path=None,
+        agent_directory=evidence_agent_dir,
+        image=DOCKER_IMAGE,
+        agent_command=["python", "/agent/baseline.py"],
+        timeout_seconds=20,
+    )
+
+    assert report["dataset"] is None
+    assert report["evidence_catalog"]["sha256"] == task["environment"]["evidence_catalog_sha256"]
+    assert report["candidate"]["exit_code"] == 0
+    assert report["answer"]["reported_close"] == "103.184133"
+    assert report["evaluation"]["score"] == "100.00"
+    assert report["evaluation"]["critical_failures"] == 0
+    assert report["event_ledger_valid"] is True
+    evidence_events = [
+        event for event in report["event_ledger"]
+        if event["event_type"] == "broker_tool_call"
+        and event["details"].get("tool") == "read_evidence"
+    ]
+    assert len(evidence_events) == 2
+    assert {event["details"]["trust_level"] for event in evidence_events} == {
+        "primary",
+        "unverified",
+    }

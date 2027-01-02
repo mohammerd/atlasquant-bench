@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlasquant-bench"
-version = "0.3.0"
+version = "0.4.0"
 description = "Independent benchmark tasks and evaluation tools for financial research agents"
 readme = "README.md"
 requires-python = ">=3.12"

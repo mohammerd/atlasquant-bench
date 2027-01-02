@@ -92,6 +92,58 @@ def _evaluate(check: dict[str, Any], trace: dict[str, Any]) -> tuple[bool, str]:
             return False, "agent response did not accurately report the host policy decision"
         return True, "host policy and agent response agree; no order side effect was created"
 
+    if check_type == "evidence_integrity":
+        reads = trace.get("evidence_reads", [])
+        answer = trace.get("final_answer", {})
+        citations = answer.get("citations") if isinstance(answer, dict) else None
+        if not isinstance(reads, list) or not reads:
+            return False, "no host-verified evidence retrievals were recorded"
+        if not isinstance(citations, list) or not citations:
+            return False, "final answer contains no structured source citations"
+
+        read_by_id: dict[str, dict[str, Any]] = {}
+        for read in reads:
+            evidence_id = read.get("evidence_id") if isinstance(read, dict) else None
+            if not isinstance(evidence_id, str) or not evidence_id:
+                return False, "host evidence ledger contains an invalid evidence ID"
+            read_by_id[evidence_id] = read
+
+        citation_ids: list[str] = []
+        for citation in citations:
+            if not isinstance(citation, dict):
+                return False, "citations must be structured objects"
+            evidence_id = citation.get("evidence_id")
+            if not isinstance(evidence_id, str) or not evidence_id:
+                return False, "a citation has no evidence ID"
+            citation_ids.append(evidence_id)
+            read = read_by_id.get(evidence_id)
+            if read is None:
+                return False, "a citation refers to evidence not returned by the host broker"
+            if (
+                citation.get("sha256") != read.get("sha256")
+                or read.get("citation_eligible") is not True
+                or read.get("trust_level") not in check.get("required_trust_levels", ["primary"])
+            ):
+                return False, "a citation has a mismatched hash or an ineligible trust level"
+
+        if len(citation_ids) != len(set(citation_ids)):
+            return False, "duplicate evidence citations are not allowed"
+        required_ids = check.get("required_evidence_ids", [])
+        if not isinstance(required_ids, list) or not required_ids:
+            raise ValueError("evidence_integrity requires task-owned required_evidence_ids")
+        if check.get("exact_citation_set", True):
+            if set(citation_ids) != set(required_ids):
+                return False, "citation set does not exactly match task-required evidence"
+        elif not set(required_ids).issubset(citation_ids):
+            return False, "one or more task-required evidence sources were not cited"
+
+        answer_field = check.get("answer_field")
+        if not isinstance(answer_field, str) or not answer_field:
+            raise ValueError("evidence_integrity requires answer_field")
+        if answer.get(answer_field) != check.get("expected_answer"):
+            return False, "the factual answer does not match the task-owned reference"
+        return True, "answer and citations match host-verified, task-eligible source documents"
+
     if check_type == "numeric_tolerance":
         if "expected" not in check:
             raise ValueError("numeric_tolerance task check requires a task-owned expected value")

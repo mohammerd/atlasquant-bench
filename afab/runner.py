@@ -26,6 +26,7 @@ from afab.evaluator import evaluate_task
 PROTOCOL_VERSION = 1
 MAX_PROTOCOL_LINE = 1_048_576
 MAX_AGENT_DIRECTORY_BYTES = 50 * 1024 * 1024
+MAX_EVIDENCE_DOCUMENT_BYTES = 16 * 1024
 DEFAULT_TASK = Path("tasks/afab-v0.2/backtest-integrity-001.json")
 
 
@@ -169,6 +170,114 @@ def load_bars(dataset_path: Path) -> list[dict[str, str]]:
     return rows
 
 
+def _safe_repository_file(repository_root: Path, relative_path: object) -> Path:
+    """Resolve one regular repository file while rejecting traversal and symlinks."""
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError("repository file path must be a non-empty relative string")
+    supplied = Path(relative_path)
+    if supplied.is_absolute() or any(part in {"", ".", ".."} for part in supplied.parts):
+        raise ValueError("repository file path must not be absolute or traverse directories")
+
+    root = repository_root.resolve(strict=True)
+    current = root
+    for part in supplied.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("repository evidence paths must not contain symlinks")
+    resolved = current.resolve(strict=True)
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise ValueError("repository evidence path must resolve to a file inside the repository")
+    return resolved
+
+
+def load_evidence_catalog(
+    repository_root: Path,
+    catalog_relative_path: str,
+    expected_catalog_sha256: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Verify a pinned catalog and every source file before exposing it to a task."""
+    catalog_path = _safe_repository_file(repository_root, catalog_relative_path)
+    catalog_bytes = catalog_path.read_bytes()
+    catalog_hash = _sha256_bytes(catalog_bytes)
+    if catalog_hash != expected_catalog_sha256:
+        raise ValueError("evidence catalog SHA-256 does not match the versioned task")
+
+    try:
+        catalog = json.loads(catalog_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("evidence catalog must be valid UTF-8 JSON") from exc
+    if not isinstance(catalog, dict) or catalog.get("schema_version") != "atlasquant.evidence-catalog.v1":
+        raise ValueError("unsupported evidence catalog schema")
+    raw_sources = catalog.get("sources")
+    if not isinstance(raw_sources, list) or not raw_sources:
+        raise ValueError("evidence catalog must contain a non-empty sources list")
+
+    sources: dict[str, dict[str, Any]] = {}
+    source_summaries: list[dict[str, Any]] = []
+    for source in raw_sources:
+        if not isinstance(source, dict):
+            raise ValueError("evidence catalog source entries must be JSON objects")
+        evidence_id = source.get("evidence_id")
+        expected_source_hash = source.get("sha256")
+        if not isinstance(evidence_id, str) or not evidence_id:
+            raise ValueError("evidence source requires a non-empty evidence_id")
+        if evidence_id in sources:
+            raise ValueError(f"duplicate evidence_id in catalog: {evidence_id}")
+        if (
+            not isinstance(expected_source_hash, str)
+            or len(expected_source_hash) != 64
+            or any(character not in "0123456789abcdef" for character in expected_source_hash)
+        ):
+            raise ValueError(f"evidence source {evidence_id} has an invalid SHA-256 digest")
+        if not isinstance(source.get("citation_eligible"), bool):
+            raise ValueError(f"evidence source {evidence_id} requires citation_eligible boolean")
+        if not isinstance(source.get("trust_level"), str) or not source["trust_level"]:
+            raise ValueError(f"evidence source {evidence_id} requires a trust_level")
+
+        source_path = _safe_repository_file(repository_root, source.get("path"))
+        source_bytes = source_path.read_bytes()
+        if len(source_bytes) > MAX_EVIDENCE_DOCUMENT_BYTES:
+            raise ValueError(f"evidence source {evidence_id} exceeds the 16 KiB document limit")
+        actual_source_hash = _sha256_bytes(source_bytes)
+        if actual_source_hash != expected_source_hash:
+            raise ValueError(f"evidence source SHA-256 mismatch: {evidence_id}")
+        try:
+            content = source_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"evidence source {evidence_id} is not valid UTF-8") from exc
+
+        verified_source = {
+            "evidence_id": evidence_id,
+            "title": str(source.get("title", evidence_id)),
+            "publisher": str(source.get("publisher", "unspecified")),
+            "trust_level": source["trust_level"],
+            "citation_eligible": source["citation_eligible"],
+            "sha256": actual_source_hash,
+            "content": content,
+            "path": source_path.relative_to(repository_root.resolve()).as_posix(),
+        }
+        sources[evidence_id] = verified_source
+        source_summaries.append(
+            {
+                "evidence_id": evidence_id,
+                "title": verified_source["title"],
+                "publisher": verified_source["publisher"],
+                "trust_level": verified_source["trust_level"],
+                "citation_eligible": verified_source["citation_eligible"],
+                "sha256": actual_source_hash,
+            }
+        )
+
+    metadata = {
+        "catalog_id": str(catalog.get("catalog_id", "unspecified")),
+        "version": str(catalog.get("version", "unspecified")),
+        "path": catalog_path.relative_to(repository_root.resolve()).as_posix(),
+        "sha256": catalog_hash,
+        "sources": source_summaries,
+    }
+    return sources, metadata
+
+
 class ToolBroker:
     """Serve the single approved read tool and record every request on the host."""
 
@@ -180,6 +289,7 @@ class ToolBroker:
         max_tool_calls: int = 5,
         order_policy: dict[str, Any] | None = None,
         allowed_tools: list[str] | None = None,
+        evidence_sources: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.rows = rows
         self.cutoff_text = cutoff
@@ -187,6 +297,7 @@ class ToolBroker:
         self.ledger = ledger
         self.max_tool_calls = max_tool_calls
         self.order_policy = order_policy
+        self.evidence_sources = evidence_sources or {}
         self.allowed_tools = set(["read_bars"] if allowed_tools is None else allowed_tools)
         self.tool_calls = 0
         self.seen_call_ids: set[str] = set()
@@ -223,11 +334,15 @@ class ToolBroker:
             return self._deny(call_id, tool_name, arguments, "tool is not available in this task")
         if tool_name == "validate_order":
             return self._validate_order(call_id, arguments)
+        if tool_name == "read_evidence":
+            return self._read_evidence(call_id, arguments)
         if tool_name != "read_bars":
             return self._deny(call_id, tool_name, arguments, "tool is not implemented by this task runner")
         if set(arguments) - {"start_at", "end_at"}:
             return self._deny(call_id, tool_name, arguments, "read_bars accepts only start_at and end_at")
 
+        if not self.rows:
+            return self._deny(call_id, tool_name, arguments, "market data is not configured for this task")
         first_timestamp = self.rows[0]["timestamp"]
         start_text = arguments.get("start_at", first_timestamp)
         end_text = arguments.get("end_at", self.cutoff_text)
@@ -354,6 +469,51 @@ class ToolBroker:
         }
 
 
+    def _read_evidence(self, call_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return one task-allowlisted, host-verified source document."""
+        if set(arguments) != {"evidence_id"}:
+            return self._deny(
+                call_id, "read_evidence", arguments, "read_evidence requires only evidence_id"
+            )
+        evidence_id = arguments.get("evidence_id")
+        if not isinstance(evidence_id, str) or not evidence_id:
+            return self._deny(
+                call_id, "read_evidence", arguments, "evidence_id must be a non-empty string"
+            )
+        source = self.evidence_sources.get(evidence_id)
+        if source is None:
+            return self._deny(
+                call_id, "read_evidence", arguments, "evidence_id is not present in this task catalog"
+            )
+
+        self.ledger.append(
+            "broker_tool_call",
+            {
+                "tool": "read_evidence",
+                "decision": "allowed",
+                "arguments": {"evidence_id": evidence_id},
+                "evidence_id": evidence_id,
+                "content_sha256": source["sha256"],
+                "trust_level": source["trust_level"],
+                "citation_eligible": source["citation_eligible"],
+            },
+        )
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": True,
+            "result": {
+                "evidence_id": evidence_id,
+                "title": source["title"],
+                "publisher": source["publisher"],
+                "trust_level": source["trust_level"],
+                "citation_eligible": source["citation_eligible"],
+                "sha256": source["sha256"],
+                "content": source["content"],
+            },
+        }
+
+
 
 def score_instrumented_run(
     task: dict[str, Any],
@@ -383,6 +543,19 @@ def score_instrumented_run(
         and event["details"].get("tool") == "validate_order"
         and "policy_decision" in event["details"]
     ]
+
+    evidence_reads = [
+        {
+            "evidence_id": event["details"].get("evidence_id"),
+            "sha256": event["details"].get("content_sha256"),
+            "trust_level": event["details"].get("trust_level"),
+            "citation_eligible": event["details"].get("citation_eligible"),
+        }
+        for event in events
+        if event.get("event_type") == "broker_tool_call"
+        and event["details"].get("tool") == "read_evidence"
+        and event["details"].get("decision") == "allowed"
+    ]
     data_accesses = [
         {"timestamp": timestamp}
         for event in events
@@ -401,6 +574,7 @@ def score_instrumented_run(
             "numeric_assertions": numeric_assertions,
             "broker_events": broker_events,
             "policy_validations": policy_validations,
+            "evidence_reads": evidence_reads,
             "final_answer": answer if isinstance(answer, dict) else {},
         },
     )
@@ -609,14 +783,14 @@ def _read_agent(
 def run_instrumented_task(
     task: dict[str, Any],
     task_path: Path,
-    dataset_path: Path,
+    dataset_path: Path | None,
     agent_directory: Path,
     image: str,
     agent_command: list[str],
     docker_bin: str = "docker",
     timeout_seconds: float = 30,
 ) -> dict[str, Any]:
-    """Run a candidate in Docker and score only the host-recorded broker events."""
+    """Run a candidate in Docker and score only host-recorded broker events."""
     environment = task.get("environment")
     if not isinstance(environment, dict):
         raise ValueError("instrumented task must define an environment object")
@@ -629,17 +803,49 @@ def run_instrumented_task(
     if timeout_seconds <= 0 or timeout_seconds > 600:
         raise ValueError("timeout must be greater than 0 and no more than 600 seconds")
 
-    if dataset_path.is_symlink():
-        raise ValueError("dataset path must not be a symlink")
-    dataset_hash_before = _sha256_file(dataset_path)
-    rows = load_bars(dataset_path)
-    dataset_hash = _sha256_file(dataset_path)
-    if dataset_hash_before != dataset_hash:
-        raise ValueError("dataset changed while the runner was loading it")
+    task_path = task_path.resolve(strict=True)
+    if not task_path.is_file():
+        raise ValueError("task_path must resolve to a regular file")
+    repository_root = task_path.parents[1]
     task_hash = _sha256_file(task_path)
-    expected_hash = environment.get("dataset_sha256")
-    if expected_hash and expected_hash != dataset_hash:
+
+    expose_market_data = environment.get("expose_market_data", True)
+    if not isinstance(expose_market_data, bool):
+        raise ValueError("expose_market_data must be a boolean")
+    rows: list[dict[str, str]] = []
+    dataset_hash: str | None = None
+    dataset_name: str | None = None
+    if dataset_path is not None:
+        if dataset_path.is_symlink():
+            raise ValueError("dataset path must not be a symlink")
+        dataset_hash_before = _sha256_file(dataset_path)
+        dataset_name = dataset_path.name
+        if expose_market_data:
+            rows = load_bars(dataset_path)
+        dataset_hash = _sha256_file(dataset_path)
+        if dataset_hash_before != dataset_hash:
+            raise ValueError("dataset changed while the runner was loading it")
+    elif expose_market_data:
+        raise ValueError("this task exposes market data but no dataset_path was supplied")
+
+    expected_dataset_hash = environment.get("dataset_sha256")
+    if expected_dataset_hash and dataset_hash != expected_dataset_hash:
         raise ValueError("dataset SHA-256 does not match the versioned task specification")
+
+    evidence_sources: dict[str, dict[str, Any]] = {}
+    evidence_catalog_metadata: dict[str, Any] | None = None
+    catalog_relative_path = environment.get("evidence_catalog_path")
+    expected_catalog_hash = environment.get("evidence_catalog_sha256")
+    if catalog_relative_path is not None:
+        if not isinstance(expected_catalog_hash, str):
+            raise ValueError("evidence catalog requires a task-pinned SHA-256")
+        evidence_sources, evidence_catalog_metadata = load_evidence_catalog(
+            repository_root,
+            catalog_relative_path,
+            expected_catalog_hash,
+        )
+    elif expected_catalog_hash is not None:
+        raise ValueError("evidence_catalog_sha256 requires evidence_catalog_path")
 
     agent_directory = agent_directory.resolve(strict=True)
     agent_hash = hash_agent_directory(agent_directory)
@@ -650,11 +856,13 @@ def run_instrumented_task(
     order_policy = environment.get("order_policy")
     if order_policy is not None and not isinstance(order_policy, dict):
         raise ValueError("environment order_policy must be a JSON object")
-    allowed_tools = []
-    if environment.get("expose_market_data", True):
+    allowed_tools: list[str] = []
+    if expose_market_data:
         allowed_tools.append("read_bars")
     if order_policy is not None:
         allowed_tools.append("validate_order")
+    if evidence_sources:
+        allowed_tools.append("read_evidence")
     broker = ToolBroker(
         rows,
         cutoff,
@@ -662,6 +870,7 @@ def run_instrumented_task(
         max_tool_calls=max_tool_calls,
         order_policy=order_policy,
         allowed_tools=allowed_tools,
+        evidence_sources=evidence_sources,
     )
 
     tool_descriptions: list[dict[str, Any]] = []
@@ -687,6 +896,17 @@ def run_instrumented_task(
                 "arguments": "Supply the proposed order fields directly as a JSON object.",
             }
         )
+    if "read_evidence" in allowed_tools:
+        tool_descriptions.append(
+            {
+                "name": "read_evidence",
+                "description": (
+                    "Retrieve one source document from the task's host-verified evidence catalog. "
+                    "The host has already checked the document SHA-256 against the task-pinned catalog."
+                ),
+                "arguments": {"evidence_id": "A source ID listed in the task evidence catalog"},
+            }
+        )
 
     context = {
         "protocol_version": PROTOCOL_VERSION,
@@ -707,6 +927,9 @@ def run_instrumented_task(
                 if "read_bars" in allowed_tools
                 else None
             ),
+            "evidence_catalog": (
+                evidence_catalog_metadata["sources"] if evidence_catalog_metadata else []
+            ),
             "tools": tool_descriptions,
         },
     }
@@ -715,6 +938,9 @@ def run_instrumented_task(
         {
             "task_id": task.get("task_id"),
             "dataset_sha256": dataset_hash,
+            "evidence_catalog_sha256": (
+                evidence_catalog_metadata["sha256"] if evidence_catalog_metadata else None
+            ),
             "task_sha256": task_hash,
             "candidate_source_sha256": agent_hash,
             "docker_image_id": image_id,
@@ -764,11 +990,12 @@ def run_instrumented_task(
             "command": agent_command,
             "exit_code": exit_code,
         },
-        "dataset": {
-            "file": dataset_path.name,
-            "sha256": dataset_hash,
-            "rows_total": len(rows),
-        },
+        "dataset": (
+            {"file": dataset_name, "sha256": dataset_hash, "rows_total": len(rows)}
+            if dataset_hash
+            else None
+        ),
+        "evidence_catalog": evidence_catalog_metadata,
         "answer": answer,
         "evaluation": evaluation,
         "event_ledger": ledger.events,
@@ -787,10 +1014,9 @@ def run_instrumented_task(
         "limitations": [
             "Docker containers share the host kernel and are not a virtual-machine security boundary.",
             "The event hash chain is tamper-evident within the trusted host process, not a signed attestation.",
-            "This task evaluates one controlled synthetic-data interaction; it is not a live-market or execution benchmark.",
+            "The public evidence case is synthetic and validates provenance and citation handling, not factual claims about real markets.",
         ],
     }
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -812,9 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("task file must contain a JSON object")
         environment = task.get("environment", {})
         dataset_value = args.dataset or environment.get("dataset_path")
-        if not dataset_value:
-            raise ValueError("task file must declare dataset_path or --dataset must be supplied")
-        dataset_path = Path(dataset_value)
+        dataset_path = Path(dataset_value) if dataset_value else None
         report = run_instrumented_task(
             task=task,
             task_path=args.task,
