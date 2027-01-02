@@ -1,0 +1,15 @@
+{
+  "schema_version": "atlasquant.dataset-catalog.v1",
+  "datasets": [
+    {
+      "dataset_id": "synthetic-ohlcv-001",
+      "version": "1.0.0",
+      "title": "Synthetic OHLCV Research Fixture",
+      "path": "financial-research/synthetic-ohlcv-v1.csv",
+      "manifest": "financial-research/synthetic-ohlcv-v1.csv.manifest.json",
+      "synthetic": true,
+      "license": "Apache-2.0",
+      "purpose": "Evaluator and tooling smoke tests only"
+    }
+  ]
+}

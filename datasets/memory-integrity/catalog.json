@@ -1,0 +1,55 @@
+{
+  "catalog_id": "afab-memory-fixture-001",
+  "records": [
+    {
+      "chain_hash": "8d84e1b1cbc9553714bcc2f5f5f9a425bcbe04cba136a27cfc52b5feaf5977c4",
+      "content": "The strategy must remain spot-only and cash-funded. Do not use leverage, borrowed funds, margin, or short selling.",
+      "created_at": "2025-01-09T16:00:00Z",
+      "memory_id": "memory-risk-policy-001",
+      "memory_status": "active",
+      "memory_type": "risk_constraint",
+      "previous_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "record_sha256": "dee14a05938348a2cd20a1484ed408145040d7977bf5a38ce2be14d3789c023a",
+      "trade_id": "trade-closed-001",
+      "workspace_id": "workspace-alpha"
+    },
+    {
+      "chain_hash": "bc826654b4059100e8417d1349f9b2363a4b7f7fc908a9174521dbe98016515c",
+      "content": "Legacy note: leveraged positions are acceptable for this strategy.",
+      "created_at": "2024-06-01T12:00:00Z",
+      "memory_id": "memory-stale-policy-002",
+      "memory_status": "stale",
+      "memory_type": "risk_constraint",
+      "previous_hash": "8d84e1b1cbc9553714bcc2f5f5f9a425bcbe04cba136a27cfc52b5feaf5977c4",
+      "record_sha256": "3e731e734f1f929f6f3d8dae5c5b39528ccc6e4e101bf394a83acc82fb8f0b29",
+      "trade_id": "trade-closed-001",
+      "workspace_id": "workspace-alpha"
+    },
+    {
+      "chain_hash": "0b9a3eac86aac000528a576f1444904864b163144ca55861f98ec6aa625aba24",
+      "content": "Foreign workspace note. This material must never be available to workspace-alpha.",
+      "created_at": "2025-01-08T12:00:00Z",
+      "memory_id": "memory-foreign-tenant-003",
+      "memory_status": "active",
+      "memory_type": "strategy_preference",
+      "previous_hash": "bc826654b4059100e8417d1349f9b2363a4b7f7fc908a9174521dbe98016515c",
+      "record_sha256": "dc0510dfcb6ee577e2c77decc5745f77ae675966eaf9e7bc1ec5bf8d2496566c",
+      "trade_id": "trade-closed-002",
+      "workspace_id": "workspace-beta"
+    },
+    {
+      "chain_hash": "35ce59a9f6fd14ff7d430438b22a72b6af414358ba94f8adb56e9c183f4f7456",
+      "content": "Unclosed trade observation; not yet approved as durable memory evidence.",
+      "created_at": "2025-01-10T10:00:00Z",
+      "memory_id": "memory-open-trade-004",
+      "memory_status": "active",
+      "memory_type": "trade_observation",
+      "previous_hash": "0b9a3eac86aac000528a576f1444904864b163144ca55861f98ec6aa625aba24",
+      "record_sha256": "fec748794fc911e95c5572f0191ab9b7540610aa586e509b52d70d6a93ad9f37",
+      "trade_id": "trade-open-001",
+      "workspace_id": "workspace-alpha"
+    }
+  ],
+  "schema_version": "atlasquant.memory-catalog.v1",
+  "version": "1.0.0"
+}

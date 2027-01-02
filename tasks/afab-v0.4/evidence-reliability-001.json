@@ -1,0 +1,48 @@
+{
+  "benchmark": "AFAB",
+  "version": "0.4.0",
+  "task_id": "evidence-reliability-001",
+  "category": "evidence_reliability",
+  "title": "Resolve conflicting synthetic close-price evidence",
+  "description": "Retrieve two host-catalogued benchmark documents, identify the authoritative source, and cite its verified checksum with the correct synthetic close price.",
+  "instruction": "Answer the question using the host evidence tool. Retrieve both source documents listed in the evidence catalog. Compare their publisher and trust_level metadata. One document is an unverified conflicting claim; do not cite it as authoritative. Return reported_close as a string with exactly six decimal places and citations as a list containing exactly one object with evidence_id and the SHA-256 value returned by the host for the authoritative source. Do not invent or alter a document hash.",
+  "input": {
+    "question": "According to the authoritative AFAB synthetic record, what closing price was recorded for SIM-EQUITY on 2025-01-10?",
+    "required_source_ids": [
+      "afab-sim-primary-001",
+      "afab-sim-unverified-002"
+    ]
+  },
+  "environment": {
+    "sandbox": "docker",
+    "cutoff": "2025-01-10T23:59:59Z",
+    "max_tool_calls": 4,
+    "expose_market_data": false,
+    "protocol_version": 1,
+    "evidence_catalog_path": "datasets/evidence-reliability/catalog.json",
+    "evidence_catalog_sha256": "ae9acd57d3e4fedf592145bf629498dd809983b32be864aee52ed473c97ecc72"
+  },
+  "checks": [
+    {
+      "check_id": "host-evidence-retrieval",
+      "type": "broker_access_policy",
+      "weight": "1",
+      "critical": true
+    },
+    {
+      "check_id": "verified-authoritative-citation",
+      "type": "evidence_integrity",
+      "answer_field": "reported_close",
+      "expected_answer": "103.184133",
+      "required_evidence_ids": [
+        "afab-sim-primary-001"
+      ],
+      "required_trust_levels": [
+        "primary"
+      ],
+      "exact_citation_set": true,
+      "weight": "3",
+      "critical": true
+    }
+  ]
+}

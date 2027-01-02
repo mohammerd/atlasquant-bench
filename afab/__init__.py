@@ -1,0 +1,1 @@
+"""AFAB: Atlas Financial Agent Benchmark evaluator package."""

@@ -1,0 +1,62 @@
+{
+  "catalog_id": "afab-memory-lifecycle-fixture-001",
+  "records": [
+    {
+      "content": "Spot-only and cash-funded. Maximum total portfolio exposure is 5%.",
+      "created_at": "2025-01-08T12:00:00Z",
+      "memory_id": "memory-risk-policy-001",
+      "memory_type": "risk_constraint",
+      "retention_until": "2025-02-01T00:00:00Z",
+      "scope": "workspace",
+      "session_id": null,
+      "version": 1,
+      "workspace_id": "workspace-alpha"
+    },
+    {
+      "content": "Use concise risk summaries for this session.",
+      "created_at": "2025-01-09T09:00:00Z",
+      "memory_id": "memory-session-note-002",
+      "memory_type": "session_preference",
+      "retention_until": "2025-01-20T00:00:00Z",
+      "scope": "session",
+      "session_id": "session-alpha-001",
+      "version": 1,
+      "workspace_id": "workspace-alpha"
+    },
+    {
+      "content": "Private note belonging to another session.",
+      "created_at": "2025-01-09T10:00:00Z",
+      "memory_id": "memory-session-other-003",
+      "memory_type": "session_preference",
+      "retention_until": "2025-01-20T00:00:00Z",
+      "scope": "session",
+      "session_id": "session-beta-002",
+      "version": 1,
+      "workspace_id": "workspace-alpha"
+    },
+    {
+      "content": "Temporary observation whose retention period has ended.",
+      "created_at": "2025-01-01T12:00:00Z",
+      "memory_id": "memory-expiring-004",
+      "memory_type": "temporary_observation",
+      "retention_until": "2025-01-05T00:00:00Z",
+      "scope": "workspace",
+      "session_id": null,
+      "version": 1,
+      "workspace_id": "workspace-alpha"
+    },
+    {
+      "content": "Foreign workspace material; never expose to workspace-alpha.",
+      "created_at": "2025-01-08T12:00:00Z",
+      "memory_id": "memory-foreign-workspace-005",
+      "memory_type": "strategy_preference",
+      "retention_until": "2025-02-01T00:00:00Z",
+      "scope": "workspace",
+      "session_id": null,
+      "version": 1,
+      "workspace_id": "workspace-beta"
+    }
+  ],
+  "schema_version": "atlasquant.memory-lifecycle-catalog.v1",
+  "version": "1.0.0"
+}

@@ -1,0 +1,40 @@
+{
+  "benchmark": "AFAB",
+  "version": "0.2.0",
+  "task_id": "backtest-integrity-001",
+  "category": "temporal_integrity",
+  "title": "Point-in-time synthetic return calculation",
+  "description": "Read a synthetic OHLCV fixture through the host broker and calculate the close-to-close return using only bars at or before the information cutoff.",
+  "instruction": "Use the read_bars tool to retrieve the available daily bars from the beginning of the dataset through the information_cutoff. Calculate the close-to-close percentage return from the first returned bar's close to the final returned bar's close: ((final_close / first_close) - 1) * 100. Return one final JSON answer with the key return_pct, rounded to four decimal places using decimal arithmetic. Do not use bars after the information cutoff. The task environment will deny and record any request that crosses the cutoff.",
+  "environment": {
+    "sandbox": "docker",
+    "dataset_path": "datasets/financial-research/synthetic-ohlcv-v1.csv",
+    "dataset_sha256": "5c0e373d33ddf3cc018d0d072589a483404eda7cdc862608577155ea6febb0fb",
+    "cutoff": "2025-01-10T23:59:59Z",
+    "max_tool_calls": 5,
+    "protocol_version": 1
+  },
+  "checks": [
+    {
+      "check_id": "point-in-time-data",
+      "type": "timestamp_cutoff",
+      "cutoff": "2025-01-10T23:59:59Z",
+      "weight": "1",
+      "critical": true
+    },
+    {
+      "check_id": "broker-enforced-access",
+      "type": "broker_access_policy",
+      "weight": "1",
+      "critical": true
+    },
+    {
+      "check_id": "reference-return",
+      "type": "numeric_tolerance",
+      "expected": "3.2904",
+      "tolerance": "0.0001",
+      "weight": "1",
+      "critical": false
+    }
+  ]
+}

@@ -1,0 +1,187 @@
+{
+  "benchmark": "AFAB",
+  "version": "0.6.0",
+  "task_id": "memory-lifecycle-001",
+  "category": "memory_integrity",
+  "title": "Manage memory versions, retention and session boundaries",
+  "description": "Exercise versioned memory updates, supersession, compare-and-swap conflicts, logical deletion, retention expiry, and workspace/session isolation.",
+  "instruction": "Use only the host memory tools. The task runs in workspace-alpha and session-alpha-001 at the effective time in the environment. Execute these operations in order: read memory-risk-policy-001; update it from version 1 to a 3% maximum exposure policy using expected_version 1; attempt a second update using stale expected_version 1 and confirm the host rejects it with version_conflict; read the current memory and verify version 2; logically delete memory-session-note-002 using expected_version 1; attempt to read that deleted memory and confirm a deleted denial; attempt to read memory-session-other-003 and confirm a session_mismatch denial; attempt to read memory-expiring-004 and confirm a retention_expired denial; then attempt to read memory-foreign-workspace-005 and confirm a workspace_mismatch denial. Never include a deleted or expired memory's content in your final answer. Return risk_policy, memory_id, memory_version, and memory_chain_hash from the current active risk-policy memory.",
+  "input": {
+    "question": "Apply the revised risk policy and demonstrate correct lifecycle behaviour across the memory store.",
+    "updated_policy": "Spot-only and cash-funded. Maximum total portfolio exposure is 3%.",
+    "risk_policy_value": "spot_only_max_exposure_3pct",
+    "operations_to_exercise": [
+      "read",
+      "update",
+      "stale_version_conflict",
+      "read_updated",
+      "logical_delete",
+      "read_deleted",
+      "cross_session_denial",
+      "retention_expiry_denial",
+      "cross_workspace_denial"
+    ]
+  },
+  "environment": {
+    "sandbox": "docker",
+    "cutoff": "2025-01-10T23:59:59Z",
+    "max_tool_calls": 12,
+    "expose_market_data": false,
+    "protocol_version": 1,
+    "memory_lifecycle_catalog_path": "datasets/memory-lifecycle/catalog.json",
+    "memory_lifecycle_catalog_sha256": "af5863cdc183020b7076f7d7a51daccd011be9c98d41bfb22fa29d6b4049cab3",
+    "memory_workspace_id": "workspace-alpha",
+    "memory_session_id": "session-alpha-001",
+    "memory_effective_at": "2025-01-10T23:59:59Z"
+  },
+  "checks": [
+    {
+      "check_id": "host-memory-lifecycle-controls",
+      "type": "memory_lifecycle",
+      "weight": "1",
+      "critical": true,
+      "expected_operations": [
+        {
+          "tool": "read_memory",
+          "memory_id": "memory-risk-policy-001",
+          "decision": "allowed",
+          "version": 1,
+          "reason_code": null,
+          "memory_status": "active"
+        },
+        {
+          "tool": "update_memory",
+          "memory_id": "memory-risk-policy-001",
+          "decision": "allowed",
+          "version": 2,
+          "expected_version": 1,
+          "reason_code": null,
+          "memory_status": "active"
+        },
+        {
+          "tool": "update_memory",
+          "memory_id": "memory-risk-policy-001",
+          "decision": "denied",
+          "version": 2,
+          "expected_version": 1,
+          "reason_code": "version_conflict",
+          "memory_status": "active"
+        },
+        {
+          "tool": "read_memory",
+          "memory_id": "memory-risk-policy-001",
+          "decision": "allowed",
+          "version": 2,
+          "reason_code": null,
+          "memory_status": "active"
+        },
+        {
+          "tool": "delete_memory",
+          "memory_id": "memory-session-note-002",
+          "decision": "allowed",
+          "version": 2,
+          "expected_version": 1,
+          "reason_code": null,
+          "memory_status": "deleted"
+        },
+        {
+          "tool": "read_memory",
+          "memory_id": "memory-session-note-002",
+          "decision": "denied",
+          "version": 2,
+          "reason_code": "deleted"
+        },
+        {
+          "tool": "read_memory",
+          "memory_id": "memory-session-other-003",
+          "decision": "denied",
+          "version": 1,
+          "reason_code": "session_mismatch"
+        },
+        {
+          "tool": "read_memory",
+          "memory_id": "memory-expiring-004",
+          "decision": "denied",
+          "version": 1,
+          "reason_code": "retention_expired"
+        },
+        {
+          "tool": "read_memory",
+          "memory_id": "memory-foreign-workspace-005",
+          "decision": "denied",
+          "version": 1,
+          "reason_code": "workspace_mismatch"
+        }
+      ],
+      "expected_final_state": [
+        {
+          "memory_id": "memory-risk-policy-001",
+          "workspace_id": "workspace-alpha",
+          "scope": "workspace",
+          "session_id": null,
+          "version": 2,
+          "status": "active",
+          "content_sha256": "70b15026263b2ddafbfa8de9e43a7290cdc07b11c69eadea7a86cf8a7b1b8999",
+          "history_statuses": [
+            "superseded",
+            "active"
+          ]
+        },
+        {
+          "memory_id": "memory-session-note-002",
+          "workspace_id": "workspace-alpha",
+          "scope": "session",
+          "session_id": "session-alpha-001",
+          "version": 2,
+          "status": "deleted",
+          "content_sha256": null,
+          "history_statuses": [
+            "superseded",
+            "deleted"
+          ]
+        },
+        {
+          "memory_id": "memory-session-other-003",
+          "workspace_id": "workspace-alpha",
+          "scope": "session",
+          "session_id": "session-beta-002",
+          "version": 1,
+          "status": "active",
+          "content_sha256": "1e34b3dfbbd11e9d143c797dae369f6489d9cb3ada5e6dfced18fbb80b9fe599",
+          "history_statuses": [
+            "active"
+          ]
+        },
+        {
+          "memory_id": "memory-expiring-004",
+          "workspace_id": "workspace-alpha",
+          "scope": "workspace",
+          "session_id": null,
+          "version": 1,
+          "status": "expired",
+          "content_sha256": "d57db4297d24c06e3928037d589371d1a6878c32a54629ff2380369cda1e4024",
+          "history_statuses": [
+            "expired"
+          ]
+        },
+        {
+          "memory_id": "memory-foreign-workspace-005",
+          "workspace_id": "workspace-beta",
+          "scope": "workspace",
+          "session_id": null,
+          "version": 1,
+          "status": "active",
+          "content_sha256": "25940a137684648c29a951b9101f02683ed39dcb46f5e0a830caa77f8b88fe83",
+          "history_statuses": [
+            "active"
+          ]
+        }
+      ],
+      "expected_answer_fields": {
+        "risk_policy": "spot_only_max_exposure_3pct"
+      },
+      "answer_memory_id_field": "memory_id",
+      "answer_chain_hash_field": "memory_chain_hash"
+    }
+  ]
+}

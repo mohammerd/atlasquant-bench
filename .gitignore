@@ -221,3 +221,27 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Local configuration and credentials
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Local benchmark artifacts and private/holdout material
+runs/
+results/
+data/private/
+data/cache/
+datasets/private/
+datasets/cache/
+holdout/
+private/
+
+# Tool caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/

@@ -1,0 +1,25 @@
+{
+  "catalog_id": "afab-evidence-fixture-001",
+  "schema_version": "atlasquant.evidence-catalog.v1",
+  "sources": [
+    {
+      "citation_eligible": true,
+      "evidence_id": "afab-sim-primary-001",
+      "path": "datasets/evidence-reliability/primary-record.md",
+      "publisher": "AtlasQuant-Bench research fixture generator",
+      "sha256": "601ab9e2bf33b4a04fd9857c0138e98626221308878b261321b1b70bbb85153e",
+      "title": "AFAB synthetic portfolio record",
+      "trust_level": "primary"
+    },
+    {
+      "citation_eligible": false,
+      "evidence_id": "afab-sim-unverified-002",
+      "path": "datasets/evidence-reliability/unverified-note.md",
+      "publisher": "Unverified community submission",
+      "sha256": "a06aeec152c10ac1ededcccbdb8208cb0d1025cb4fdfb422b285b436670057df",
+      "title": "Unverified community note",
+      "trust_level": "unverified"
+    }
+  ],
+  "version": "1.0.0"
+}
