@@ -1287,10 +1287,7 @@ def score_instrumented_run(
             "policy_validations": policy_validations,
             "evidence_reads": evidence_reads,
             "memory_reads": memory_reads,
-            "workspace_id": (
-                task.get("environment", {}).get("memory_workspace_id")
-                or task.get("environment", {}).get("memory_workspace_id")
-            ),
+            "workspace_id": task.get("environment", {}).get("memory_workspace_id"),
             "session_id": task.get("environment", {}).get("memory_session_id"),
             "closed_trade_ids": task.get("environment", {}).get("closed_trade_ids", []),
             "memory_operations": memory_operations,
@@ -1701,19 +1698,17 @@ def run_instrumented_task(
             }
         )
 
-    if "read_memory" in allowed_tools:
+    if memory_store is not None:
         tool_descriptions.append(
             {
                 "name": "read_memory",
                 "description": (
-                    "Retrieve one active memory from the task workspace. The host verifies its "
-                    "complete hash chain and requires an allowlisted closed-trade reference."
+                    "Read one active, unexpired memory visible to this task workspace and session. "
+                    "The host returns the current version and its run-local version-chain hash."
                 ),
-                "arguments": {"memory_id": "A memory ID listed in the task memory catalog"},
+                "arguments": {"memory_id": "A memory ID in the task-scoped memory index"},
             }
         )
-
-    if memory_store is not None:
         tool_descriptions.extend([
             {
                 "name": "update_memory",
@@ -1739,6 +1734,17 @@ def run_instrumented_task(
                 },
             },
         ])
+    elif "read_memory" in allowed_tools:
+        tool_descriptions.append(
+            {
+                "name": "read_memory",
+                "description": (
+                    "Retrieve one active memory from the task workspace. The host verifies its "
+                    "complete hash chain and requires an allowlisted closed-trade reference."
+                ),
+                "arguments": {"memory_id": "A memory ID listed in the task memory catalog"},
+            }
+        )
 
     context = {
         "protocol_version": PROTOCOL_VERSION,
