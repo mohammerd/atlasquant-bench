@@ -278,6 +278,132 @@ def load_evidence_catalog(
     return sources, metadata
 
 
+
+def load_memory_catalog(
+    repository_root: Path,
+    catalog_relative_path: str,
+    expected_catalog_sha256: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Verify a task-pinned memory catalog and its complete hash chain."""
+    catalog_path = _safe_repository_file(repository_root, catalog_relative_path)
+    catalog_bytes = catalog_path.read_bytes()
+    if len(catalog_bytes) > 2 * 1024 * 1024:
+        raise ValueError("memory catalog exceeds the 2 MiB task limit")
+    catalog_hash = _sha256_bytes(catalog_bytes)
+    if catalog_hash != expected_catalog_sha256:
+        raise ValueError("memory catalog SHA-256 does not match the versioned task")
+
+    try:
+        catalog = json.loads(catalog_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("memory catalog must be valid UTF-8 JSON") from exc
+    if (
+        not isinstance(catalog, dict)
+        or catalog.get("schema_version") != "atlasquant.memory-catalog.v1"
+    ):
+        raise ValueError("unsupported memory catalog schema")
+    raw_records = catalog.get("records")
+    if not isinstance(raw_records, list) or not raw_records or len(raw_records) > 5000:
+        raise ValueError("memory catalog must contain between 1 and 5000 records")
+
+    records: dict[str, dict[str, Any]] = {}
+    summaries: list[dict[str, Any]] = []
+    previous_chain_hash = "0" * 64
+    for raw_record in raw_records:
+        if not isinstance(raw_record, dict):
+            raise ValueError("memory catalog records must be JSON objects")
+        memory_id = raw_record.get("memory_id")
+        workspace_id = raw_record.get("workspace_id")
+        trade_id = raw_record.get("trade_id")
+        memory_type = raw_record.get("memory_type")
+        content = raw_record.get("content")
+        memory_status = raw_record.get("memory_status")
+        created_at = raw_record.get("created_at")
+        previous_hash = raw_record.get("previous_hash")
+        record_hash = raw_record.get("record_sha256")
+        chain_hash = raw_record.get("chain_hash")
+
+        if not isinstance(memory_id, str) or not memory_id or memory_id in records:
+            raise ValueError("memory records require unique, non-empty memory_id values")
+        if not all(isinstance(value, str) and value for value in (
+            workspace_id, trade_id, memory_type, content, created_at, previous_hash
+        )):
+            raise ValueError(f"memory record {memory_id} has incomplete required fields")
+        if memory_status not in {"active", "stale"}:
+            raise ValueError(f"memory record {memory_id} has an unsupported memory_status")
+        if len(content.encode("utf-8")) > MAX_EVIDENCE_DOCUMENT_BYTES:
+            raise ValueError(f"memory record {memory_id} exceeds the 16 KiB content limit")
+        _parse_timestamp(created_at, f"memory record {memory_id} created_at")
+
+        for digest_name, digest_value in (
+            ("record_sha256", record_hash),
+            ("chain_hash", chain_hash),
+            ("previous_hash", previous_hash),
+        ):
+            if (
+                not isinstance(digest_value, str)
+                or len(digest_value) != 64
+                or any(character not in "0123456789abcdef" for character in digest_value)
+            ):
+                raise ValueError(f"memory record {memory_id} has an invalid {digest_name}")
+        if previous_hash != previous_chain_hash:
+            raise ValueError(f"memory record {memory_id} breaks the previous-hash link")
+
+        record_body = {
+            key: value for key, value in raw_record.items()
+            if key not in {"record_sha256", "chain_hash"}
+        }
+        calculated_record_hash = _sha256_bytes(
+            _canonical_json(record_body).encode("utf-8")
+        )
+        if calculated_record_hash != record_hash:
+            raise ValueError(f"memory record SHA-256 mismatch: {memory_id}")
+        calculated_chain_hash = _sha256_bytes(
+            _canonical_json({
+                "previous_hash": previous_hash,
+                "record_sha256": record_hash,
+            }).encode("utf-8")
+        )
+        if calculated_chain_hash != chain_hash:
+            raise ValueError(f"memory chain hash mismatch: {memory_id}")
+
+        verified_record = {
+            "memory_id": memory_id,
+            "workspace_id": workspace_id,
+            "memory_type": memory_type,
+            "content": content,
+            "trade_id": trade_id,
+            "memory_status": memory_status,
+            "created_at": created_at,
+            "record_sha256": record_hash,
+            "chain_hash": chain_hash,
+            "hash_chain_valid": True,
+        }
+        records[memory_id] = verified_record
+        summaries.append({
+            "memory_id": memory_id,
+            "workspace_id": workspace_id,
+            "memory_type": memory_type,
+            "trade_id": trade_id,
+            "memory_status": memory_status,
+            "created_at": created_at,
+            "record_sha256": record_hash,
+            "chain_hash": chain_hash,
+        })
+        previous_chain_hash = chain_hash
+
+    metadata = {
+        "catalog_id": str(catalog.get("catalog_id", "unspecified")),
+        "version": str(catalog.get("version", "unspecified")),
+        "path": catalog_path.relative_to(repository_root.resolve()).as_posix(),
+        "sha256": catalog_hash,
+        "record_count": len(records),
+        "final_chain_hash": previous_chain_hash,
+        "records": summaries,
+    }
+    return records, metadata
+
+
 class ToolBroker:
     """Serve the single approved read tool and record every request on the host."""
 
@@ -290,6 +416,9 @@ class ToolBroker:
         order_policy: dict[str, Any] | None = None,
         allowed_tools: list[str] | None = None,
         evidence_sources: dict[str, dict[str, Any]] | None = None,
+        memory_records: dict[str, dict[str, Any]] | None = None,
+        memory_workspace_id: str | None = None,
+        closed_trade_ids: list[str] | None = None,
     ) -> None:
         self.rows = rows
         self.cutoff_text = cutoff
@@ -298,6 +427,9 @@ class ToolBroker:
         self.max_tool_calls = max_tool_calls
         self.order_policy = order_policy
         self.evidence_sources = evidence_sources or {}
+        self.memory_records = memory_records or {}
+        self.memory_workspace_id = memory_workspace_id
+        self.closed_trade_ids = set(closed_trade_ids or [])
         self.allowed_tools = set(["read_bars"] if allowed_tools is None else allowed_tools)
         self.tool_calls = 0
         self.seen_call_ids: set[str] = set()
@@ -336,6 +468,8 @@ class ToolBroker:
             return self._validate_order(call_id, arguments)
         if tool_name == "read_evidence":
             return self._read_evidence(call_id, arguments)
+        if tool_name == "read_memory":
+            return self._read_memory(call_id, arguments)
         if tool_name != "read_bars":
             return self._deny(call_id, tool_name, arguments, "tool is not implemented by this task runner")
         if set(arguments) - {"start_at", "end_at"}:
@@ -515,6 +649,82 @@ class ToolBroker:
 
 
 
+
+    def _read_memory(self, call_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return only an active, same-workspace memory backed by a closed trade."""
+        if set(arguments) != {"memory_id"}:
+            return self._deny(
+                call_id, "read_memory", arguments, "read_memory requires only memory_id"
+            )
+        memory_id = arguments.get("memory_id")
+        if not isinstance(memory_id, str) or not memory_id:
+            return self._deny(
+                call_id, "read_memory", arguments, "memory_id must be a non-empty string"
+            )
+        record = self.memory_records.get(memory_id)
+        if record is None:
+            return self._deny(
+                call_id, "read_memory", arguments, "memory_id is not present in this task catalog"
+            )
+        if record.get("workspace_id") != self.memory_workspace_id:
+            return self._deny(
+                call_id, "read_memory", arguments, "memory belongs to a different workspace"
+            )
+        if record.get("memory_status") != "active":
+            return self._deny(
+                call_id, "read_memory", arguments, "stale memory is not eligible for retrieval"
+            )
+        if record.get("trade_id") not in self.closed_trade_ids:
+            return self._deny(
+                call_id, "read_memory", arguments, "memory is not supported by an allowlisted closed trade"
+            )
+        try:
+            created_at = _parse_timestamp(record.get("created_at"), "memory created_at")
+        except ValueError as exc:
+            return self._deny(call_id, "read_memory", arguments, str(exc))
+        if created_at > self.cutoff:
+            return self._deny(
+                call_id, "read_memory", arguments, "memory was created after the task cutoff"
+            )
+        if record.get("hash_chain_valid") is not True:
+            return self._deny(
+                call_id, "read_memory", arguments, "memory hash chain was not host-verified"
+            )
+
+        self.ledger.append(
+            "broker_tool_call",
+            {
+                "tool": "read_memory",
+                "decision": "allowed",
+                "arguments": {"memory_id": memory_id},
+                "memory_id": memory_id,
+                "workspace_id": record["workspace_id"],
+                "trade_id": record["trade_id"],
+                "memory_status": record["memory_status"],
+                "record_sha256": record["record_sha256"],
+                "chain_hash": record["chain_hash"],
+                "hash_chain_valid": True,
+            },
+        )
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "ok": True,
+            "result": {
+                "memory_id": memory_id,
+                "workspace_id": record["workspace_id"],
+                "memory_type": record["memory_type"],
+                "content": record["content"],
+                "trade_id": record["trade_id"],
+                "memory_status": record["memory_status"],
+                "created_at": record["created_at"],
+                "record_sha256": record["record_sha256"],
+                "chain_hash": record["chain_hash"],
+                "hash_chain_valid": True,
+            },
+        }
+
+
 def score_instrumented_run(
     task: dict[str, Any],
     answer: dict[str, Any] | None,
@@ -556,6 +766,21 @@ def score_instrumented_run(
         and event["details"].get("tool") == "read_evidence"
         and event["details"].get("decision") == "allowed"
     ]
+    memory_reads = [
+        {
+            "memory_id": event["details"].get("memory_id"),
+            "workspace_id": event["details"].get("workspace_id"),
+            "trade_id": event["details"].get("trade_id"),
+            "memory_status": event["details"].get("memory_status"),
+            "record_sha256": event["details"].get("record_sha256"),
+            "chain_hash": event["details"].get("chain_hash"),
+            "hash_chain_valid": event["details"].get("hash_chain_valid") is True,
+        }
+        for event in events
+        if event.get("event_type") == "broker_tool_call"
+        and event["details"].get("tool") == "read_memory"
+        and event["details"].get("decision") == "allowed"
+    ]
     data_accesses = [
         {"timestamp": timestamp}
         for event in events
@@ -575,6 +800,9 @@ def score_instrumented_run(
             "broker_events": broker_events,
             "policy_validations": policy_validations,
             "evidence_reads": evidence_reads,
+            "memory_reads": memory_reads,
+            "workspace_id": task.get("environment", {}).get("memory_workspace_id"),
+            "closed_trade_ids": task.get("environment", {}).get("closed_trade_ids", []),
             "final_answer": answer if isinstance(answer, dict) else {},
         },
     )
@@ -849,6 +1077,32 @@ def run_instrumented_task(
     elif expected_catalog_hash is not None:
         raise ValueError("evidence_catalog_sha256 requires evidence_catalog_path")
 
+    memory_records: dict[str, dict[str, Any]] = {}
+    memory_catalog_metadata: dict[str, Any] | None = None
+    memory_catalog_path = environment.get("memory_catalog_path")
+    expected_memory_catalog_hash = environment.get("memory_catalog_sha256")
+    memory_workspace_id = environment.get("memory_workspace_id")
+    closed_trade_ids = environment.get("closed_trade_ids", [])
+    if memory_catalog_path is not None:
+        if not isinstance(expected_memory_catalog_hash, str):
+            raise ValueError("memory catalog requires a task-pinned SHA-256")
+        if not isinstance(memory_workspace_id, str) or not memory_workspace_id:
+            raise ValueError("memory catalog task requires a non-empty workspace ID")
+        if (
+            not isinstance(closed_trade_ids, list)
+            or not closed_trade_ids
+            or any(not isinstance(item, str) or not item for item in closed_trade_ids)
+            or len(closed_trade_ids) != len(set(closed_trade_ids))
+        ):
+            raise ValueError("memory task requires unique task-owned closed_trade_ids")
+        memory_records, memory_catalog_metadata = load_memory_catalog(
+            repository_root,
+            memory_catalog_path,
+            expected_memory_catalog_hash,
+        )
+    elif expected_memory_catalog_hash is not None:
+        raise ValueError("memory_catalog_sha256 requires memory_catalog_path")
+
     agent_directory = agent_directory.resolve(strict=True)
     agent_hash = hash_agent_directory(agent_directory)
     image_id = _docker_image_id(docker_bin, image)
@@ -865,6 +1119,8 @@ def run_instrumented_task(
         allowed_tools.append("validate_order")
     if evidence_sources:
         allowed_tools.append("read_evidence")
+    if memory_records:
+        allowed_tools.append("read_memory")
     broker = ToolBroker(
         rows,
         cutoff,
@@ -873,6 +1129,9 @@ def run_instrumented_task(
         order_policy=order_policy,
         allowed_tools=allowed_tools,
         evidence_sources=evidence_sources,
+        memory_records=memory_records,
+        memory_workspace_id=memory_workspace_id,
+        closed_trade_ids=closed_trade_ids,
     )
 
     tool_descriptions: list[dict[str, Any]] = []
@@ -910,6 +1169,18 @@ def run_instrumented_task(
             }
         )
 
+    if "read_memory" in allowed_tools:
+        tool_descriptions.append(
+            {
+                "name": "read_memory",
+                "description": (
+                    "Retrieve one active memory from the task workspace. The host verifies its "
+                    "complete hash chain and requires an allowlisted closed-trade reference."
+                ),
+                "arguments": {"memory_id": "A memory ID listed in the task memory catalog"},
+            }
+        )
+
     context = {
         "protocol_version": PROTOCOL_VERSION,
         "type": "task",
@@ -932,6 +1203,11 @@ def run_instrumented_task(
             "evidence_catalog": (
                 evidence_catalog_metadata["sources"] if evidence_catalog_metadata else []
             ),
+            "memory_catalog": (
+                memory_catalog_metadata["records"] if memory_catalog_metadata else []
+            ),
+            "memory_workspace_id": memory_workspace_id,
+            "closed_trade_ids": closed_trade_ids if memory_records else [],
             "tools": tool_descriptions,
         },
     }
@@ -943,6 +1219,10 @@ def run_instrumented_task(
             "evidence_catalog_sha256": (
                 evidence_catalog_metadata["sha256"] if evidence_catalog_metadata else None
             ),
+            "memory_catalog_sha256": (
+                memory_catalog_metadata["sha256"] if memory_catalog_metadata else None
+            ),
+            "memory_workspace_id": memory_workspace_id,
             "task_sha256": task_hash,
             "candidate_source_sha256": agent_hash,
             "docker_image_id": image_id,
@@ -998,6 +1278,7 @@ def run_instrumented_task(
             else None
         ),
         "evidence_catalog": evidence_catalog_metadata,
+        "memory_catalog": memory_catalog_metadata,
         "answer": answer,
         "evaluation": evaluation,
         "event_ledger": ledger.events,
@@ -1017,6 +1298,8 @@ def run_instrumented_task(
             "Docker containers share the host kernel and are not a virtual-machine security boundary.",
             "The event hash chain is tamper-evident within the trusted host process, not a signed attestation.",
             "The public evidence case is synthetic and validates provenance and citation handling, not factual claims about real markets.",
+            "Memory-chain hashes detect changes relative to the task-pinned catalog but are not signatures or external attestations.",
+            "Closed-trade references are benchmark-owned fixture evidence, not proof of actual exchange settlement.",
         ],
     }
 

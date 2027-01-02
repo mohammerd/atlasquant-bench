@@ -117,3 +117,38 @@ def test_evidence_agent_runs_inside_isolated_docker_container() -> None:
         "primary",
         "unverified",
     }
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker Engine is not installed")
+def test_memory_integrity_agent_runs_inside_isolated_docker_container() -> None:
+    task_path = ROOT / "tasks/afab-v0.5/memory-integrity-001.json"
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    memory_agent_dir = ROOT / "examples/agents/memory_integrity"
+    report = run_instrumented_task(
+        task=task,
+        task_path=task_path,
+        dataset_path=None,
+        agent_directory=memory_agent_dir,
+        image=DOCKER_IMAGE,
+        agent_command=["python", "/agent/baseline.py"],
+        timeout_seconds=20,
+    )
+
+    assert report["dataset"] is None
+    assert report["memory_catalog"]["sha256"] == task["environment"]["memory_catalog_sha256"]
+    assert report["memory_catalog"]["record_count"] == 4
+    assert report["candidate"]["exit_code"] == 0
+    assert report["answer"]["risk_policy"] == "spot_cash_only"
+    assert report["evaluation"]["score"] == "100.00"
+    assert report["evaluation"]["critical_failures"] == 0
+    assert report["event_ledger_valid"] is True
+    memory_events = [
+        event for event in report["event_ledger"]
+        if event["event_type"] == "broker_tool_call"
+        and event["details"].get("tool") == "read_memory"
+    ]
+    assert len(memory_events) == 1
+    assert memory_events[0]["details"]["decision"] == "allowed"
+    assert memory_events[0]["details"]["workspace_id"] == "workspace-alpha"
+    assert memory_events[0]["details"]["hash_chain_valid"] is True
+

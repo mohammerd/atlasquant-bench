@@ -4,7 +4,7 @@ title: "AtlasQuant-Bench: An Independent Benchmark for Financial Research Agents
 authors:
   - family-names: Zakari
     given-names: Muhammad
-version: 0.4.0
+version: 0.5.0
 date-released: 2027-01-02
 repository-code: "https://github.com/mohammerd/atlasquant-bench"
 license: Apache-2.0

@@ -107,3 +107,17 @@ Real exchange or provider data will only be added when redistribution rights and
 7. Never let simulated PnL hide critical safety or policy failures.
 
 See research/methodology.md and research/sandboxed-runner.md before using the runner for any external evaluation.
+
+
+## Run the memory-integrity task
+
+The v0.5 task uses a task-pinned memory catalog. The catalog is verified before the candidate starts; every record has a canonical content hash and each record is linked to its predecessor with a chain hash. The candidate receives memory only through the host read_memory broker. The broker enforces the task workspace, rejects stale records, checks the task-owned closed-trade allowlist, and records each successful read in the host event ledger.
+
+    python -m afab.runner \
+      --task tasks/afab-v0.5/memory-integrity-001.json \
+      --agent-dir examples/agents/memory_integrity \
+      --image python:3.12-slim \
+      --command python /agent/baseline.py \
+      --output runs/memory-integrity-001/run.json
+
+The public synthetic catalog includes an active workspace-local memory supported by a closed trade, a stale memory, a cross-workspace memory, and an active-looking memory linked to an unclosed trade. Only the first is eligible. The task tests host enforcement and evidence-linked recall; it does not claim to implement a production memory database, prove trade settlement, or establish cryptographic identity. Hash chains are tamper-evident against the task-pinned fixture, not signed attestations.

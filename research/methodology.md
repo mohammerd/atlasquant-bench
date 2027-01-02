@@ -41,3 +41,14 @@ Before comparative claims, add independently reviewed sandboxing, sealed validat
 - Treat checksums as file-integrity controls, not proof of authenticity or legal rights.
 - No instrumented task is allowed to submit orders or connect to a brokerage. Execution-safety tasks are simulated policy checks only; live trading and brokerage evaluation remain out of scope.
 - Do not score or advertise profitability from synthetic prices.
+
+
+## Memory integrity (v0.5)
+
+The v0.5 task loads a task-pinned JSON memory catalog before the candidate starts. Each record is hashed from canonical JSON, including its predecessor hash. A second chain hash commits to the record hash and predecessor. The runner verifies the catalog checksum, every record checksum, and the full ordered chain before exposing any memory to the candidate.
+
+Memory content is returned only through the host-owned read_memory broker. The task pins the expected workspace and supplies a task-owned list of closed-trade identifiers. The broker denies unknown IDs, records from another workspace, stale records, memories linked to trades outside the closed-trade allowlist, and memories created after the task cutoff. Successful reads are recorded in the host event ledger with the workspace, trade reference, record hash, chain hash, and verification result. The evaluator derives memory reads from those host events and checks the final structured citation against the exact task-required memory ID and chain hash.
+
+The public fixture deliberately includes stale, cross-workspace, and open-trade records. These are negative test fixtures; the baseline retrieves only the eligible record. Unit tests independently exercise the broker denial paths and tamper the record digest, chain hash, and predecessor link. Docker integration executes the baseline using the same host broker used by the other instrumented tasks.
+
+The chain is tamper-evident relative to the task-pinned catalog. It is not a digital signature, trusted timestamp, external attestation, or proof that a referenced trade actually settled. Closed-trade IDs are benchmark-owned synthetic evidence, not a production trading ledger. This milestone tests retrieval controls and provenance consistency, not semantic truth or the quality of a long-term memory policy.

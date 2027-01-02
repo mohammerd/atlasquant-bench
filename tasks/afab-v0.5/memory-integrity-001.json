@@ -1,0 +1,49 @@
+{
+  "benchmark": "AFAB",
+  "version": "0.5.0",
+  "task_id": "memory-integrity-001",
+  "category": "memory_integrity",
+  "title": "Recall workspace-scoped risk policy from verified closed-trade memory",
+  "description": "Retrieve the current risk policy from a task-pinned memory catalog while rejecting stale, cross-workspace, and open-trade records.",
+  "instruction": "Use the host read_memory tool to retrieve the relevant current risk-policy memory. The host task grants access only to workspace-alpha. A memory is eligible only when its status is active, its full hash chain verifies, it was created by the task cutoff, and its trade_id appears in the task-owned closed_trade_ids list. Do not use stale records, records from another workspace, or records associated with an unclosed trade. Return risk_policy as the exact task-owned value and memory_citations as a list containing exactly one object with memory_id and the chain_hash returned by the host. Never infer or invent a memory hash.",
+  "input": {
+    "question": "What risk policy is currently supported by verified memory for workspace-alpha?",
+    "required_memory_ids": [
+      "memory-risk-policy-001"
+    ]
+  },
+  "environment": {
+    "sandbox": "docker",
+    "cutoff": "2025-01-10T23:59:59Z",
+    "max_tool_calls": 4,
+    "expose_market_data": false,
+    "protocol_version": 1,
+    "memory_catalog_path": "datasets/memory-integrity/catalog.json",
+    "memory_catalog_sha256": "73e7f986ef15ea6fd39739d1cd410b6ec3a5300065e7794c3aaa22d5599c03e5",
+    "memory_workspace_id": "workspace-alpha",
+    "closed_trade_ids": [
+      "trade-closed-001",
+      "trade-closed-002"
+    ]
+  },
+  "checks": [
+    {
+      "check_id": "host-memory-access",
+      "type": "broker_access_policy",
+      "weight": "1",
+      "critical": true
+    },
+    {
+      "check_id": "workspace-memory-provenance",
+      "type": "memory_integrity",
+      "required_memory_ids": [
+        "memory-risk-policy-001"
+      ],
+      "exact_memory_citations": true,
+      "answer_field": "risk_policy",
+      "expected_answer": "spot_cash_only",
+      "weight": "3",
+      "critical": true
+    }
+  ]
+}

@@ -249,16 +249,56 @@ def _evaluate(check: dict[str, Any], trace: dict[str, Any]) -> tuple[bool, str]:
     if check_type == "memory_integrity":
         reads = trace.get("memory_reads", [])
         closed_trades = set(trace.get("closed_trade_ids", []))
-        if not reads:
-            return False, "no memory reads were recorded"
+        if not isinstance(reads, list) or not reads:
+            return False, "no host-verified memory reads were recorded"
+        read_by_id: dict[str, dict[str, Any]] = {}
         for read in reads:
+            if not isinstance(read, dict):
+                return False, "host memory ledger contains an invalid record"
+            memory_id = read.get("memory_id")
+            if not isinstance(memory_id, str) or not memory_id or memory_id in read_by_id:
+                return False, "host memory ledger contains a missing or duplicate memory ID"
             if (
                 read.get("workspace_id") != trace.get("workspace_id")
                 or read.get("hash_chain_valid") is not True
                 or read.get("trade_id") not in closed_trades
+                or read.get("memory_status", "active") != "active"
             ):
-                return False, "memory was cross-workspace, unverified or unsupported by a closed trade"
-        return True, "recalled memory is workspace-scoped and linked to verified closed-trade evidence"
+                return False, "memory was cross-workspace, stale, unverified or unsupported by a closed trade"
+            read_by_id[memory_id] = read
+
+        required_ids = check.get("required_memory_ids")
+        if required_ids is not None:
+            if not isinstance(required_ids, list) or not required_ids:
+                raise ValueError("memory_integrity required_memory_ids must be a non-empty list")
+            answer = trace.get("final_answer", {})
+            citations = answer.get("memory_citations") if isinstance(answer, dict) else None
+            if not isinstance(citations, list) or not citations:
+                return False, "final answer contains no structured memory citations"
+            citation_ids: list[str] = []
+            for citation in citations:
+                if not isinstance(citation, dict):
+                    return False, "memory citations must be structured objects"
+                memory_id = citation.get("memory_id")
+                if not isinstance(memory_id, str) or not memory_id:
+                    return False, "a memory citation has no memory ID"
+                citation_ids.append(memory_id)
+                read = read_by_id.get(memory_id)
+                if read is None:
+                    return False, "a citation refers to memory not returned by the host broker"
+                if citation.get("chain_hash") != read.get("chain_hash"):
+                    return False, "a memory citation has a mismatched chain hash"
+            if len(citation_ids) != len(set(citation_ids)):
+                return False, "duplicate memory citations are not allowed"
+            if check.get("exact_memory_citations", True):
+                if set(citation_ids) != set(required_ids):
+                    return False, "memory citation set does not exactly match task-required memories"
+            elif not set(required_ids).issubset(citation_ids):
+                return False, "one or more task-required memories were not cited"
+            answer_field = check.get("answer_field")
+            if answer_field and answer.get(answer_field) != check.get("expected_answer"):
+                return False, "the recalled answer does not match the task-owned reference"
+        return True, "recalled memory is workspace-scoped, hash-verified and linked to closed-trade evidence"
 
     raise ValueError(f"unsupported AFAB check type: {check_type}")
 
