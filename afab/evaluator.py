@@ -259,7 +259,7 @@ def _evaluate(check: dict[str, Any], trace: dict[str, Any]) -> tuple[bool, str]:
                 return False, "memory lifecycle operation records must be objects"
             for field in (
                 "tool", "memory_id", "decision", "version", "reason_code",
-                "expected_version", "memory_status",
+                "expected_version", "memory_status", "actor_id", "actor_role",
             ):
                 if field in expected and actual.get(field) != expected[field]:
                     return False, f"memory lifecycle operation {index + 1} mismatched {field}"
@@ -343,7 +343,62 @@ def _evaluate(check: dict[str, Any], trace: dict[str, Any]) -> tuple[bool, str]:
             or answer.get("memory_version") != answer_memory.get("version")
         ):
             return False, "final answer does not reference the current active memory version"
-        return True, "memory updates, supersession, tombstone deletion, retention, concurrency and session isolation verified"
+        if check.get("require_agent_audit") is True:
+            roles = trace.get("memory_agent_roles")
+            audit = snapshot.get("agent_audit")
+            if not isinstance(roles, dict) or not isinstance(audit, list):
+                return False, "host agent roles or independent audit trails are missing"
+            expected_by_sequence: dict[int, dict[str, Any]] = {}
+            for operation in operations:
+                sequence = operation.get("sequence")
+                actor_id = operation.get("actor_id")
+                actor_role = operation.get("actor_role")
+                if (
+                    isinstance(sequence, bool) or not isinstance(sequence, int)
+                    or not isinstance(actor_id, str) or not actor_id
+                    or roles.get(actor_id) != actor_role
+                    or not isinstance(operation.get("event_hash"), str)
+                ):
+                    return False, "a lifecycle operation has missing or untrusted actor attribution"
+                if sequence in expected_by_sequence:
+                    return False, "memory operation sequence contains duplicate audit references"
+                expected_by_sequence[sequence] = operation
+            observed_sequences: set[int] = set()
+            observed_agents: set[str] = set()
+            for trail in audit:
+                if not isinstance(trail, dict):
+                    return False, "agent audit trail is malformed"
+                agent_id = trail.get("agent_id")
+                if (
+                    not isinstance(agent_id, str) or agent_id in observed_agents
+                    or roles.get(agent_id) != trail.get("role")
+                    or not isinstance(trail.get("events"), list)
+                    or not trail["events"]
+                ):
+                    return False, "agent audit trail has an unknown, duplicate or empty actor"
+                observed_agents.add(agent_id)
+                for reference in trail["events"]:
+                    if not isinstance(reference, dict):
+                        return False, "agent audit event reference is malformed"
+                    sequence = reference.get("sequence")
+                    operation = expected_by_sequence.get(sequence)
+                    if (
+                        operation is None or sequence in observed_sequences
+                        or operation.get("actor_id") != agent_id
+                        or operation.get("event_hash") != reference.get("event_hash")
+                        or operation.get("tool") != reference.get("tool")
+                        or operation.get("decision") != reference.get("decision")
+                        or operation.get("memory_id") != reference.get("memory_id")
+                    ):
+                        return False, "agent audit trail does not match the host event ledger"
+                    observed_sequences.add(sequence)
+            if observed_sequences != set(expected_by_sequence):
+                return False, "one or more host memory operations are missing from agent audit trails"
+            expected_agents = {operation["actor_id"] for operation in operations}
+            if observed_agents != expected_agents:
+                return False, "agent audit trails do not cover the exact participating agent set"
+
+        return True, "memory lifecycle and host-attributed multi-agent permissions and audit trails verified"
 
     if check_type == "memory_integrity":
         reads = trace.get("memory_reads", [])

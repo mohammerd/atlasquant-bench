@@ -192,3 +192,39 @@ def test_memory_lifecycle_agent_runs_inside_isolated_docker_container() -> None:
     assert lifecycle_calls[7]["details"]["reason_code"] == "retention_expired"
     assert lifecycle_calls[8]["details"]["reason_code"] == "workspace_mismatch"
 
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker Engine is not installed")
+def test_memory_coordination_agent_runs_inside_isolated_docker_container() -> None:
+    task_path = ROOT / "tasks/afab-v0.7/memory-coordination-001.json"
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    coordination_agent_dir = ROOT / "examples/agents/memory_coordination"
+    report = run_instrumented_task(
+        task=task,
+        task_path=task_path,
+        dataset_path=None,
+        agent_directory=coordination_agent_dir,
+        image=DOCKER_IMAGE,
+        agent_command=["python", "/agent/baseline.py"],
+        timeout_seconds=20,
+    )
+    assert report["dataset"] is None
+    assert report["memory_lifecycle_catalog"]["sha256"] == task["environment"]["memory_lifecycle_catalog_sha256"]
+    assert report["candidate"]["exit_code"] == 0
+    assert report["answer"]["risk_policy"] == "spot_only_max_exposure_3pct"
+    assert report["answer"]["memory_version"] == 2
+    assert report["evaluation"]["score"] == "100.00", report["evaluation"]
+    assert report["evaluation"]["critical_failures"] == 0
+    assert report["event_ledger_valid"] is True
+    snapshot = report["memory_lifecycle"]
+    assert len(snapshot["agent_audit"]) == 4
+    assert sum(len(item["events"]) for item in snapshot["agent_audit"]) == 11
+    operations = [
+        event["details"] for event in report["event_ledger"]
+        if event["event_type"] == "broker_tool_call"
+        and event["details"].get("tool") in {"read_memory", "update_memory", "delete_memory"}
+    ]
+    assert operations[3]["reason_code"] == "version_conflict"
+    assert operations[4]["reason_code"] == "permission_denied"
+    assert operations[5]["reason_code"] == "permission_denied"
+    assert operations[8]["reason_code"] == "session_mismatch"
+    assert operations[9]["reason_code"] == "workspace_mismatch"
+
